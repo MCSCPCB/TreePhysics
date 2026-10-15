@@ -4434,6 +4434,7 @@ var ContraptionCollisionSnapshotIndex = class {
     }
   }
   query(contraptionBounds, bodyVelocity) {
+    if (__privateGet(this, _cells2).size === 0) return [];
     const bounds = createMovingContraptionBounds(contraptionBounds, bodyVelocity);
     const min = indexedCellCoordinate(bounds.min, PLAYER_INDEX_CELL_SIZE);
     const max = indexedCellCoordinate(bounds.max, PLAYER_INDEX_CELL_SIZE);
@@ -4482,6 +4483,7 @@ var LocalCollisionBoxIndex = class {
     }
   }
   query(bounds, output) {
+    if (__privateGet(this, _cells3).size === 0) return;
     const min = cellCoordinate(bounds.min);
     const max = cellCoordinate(bounds.max);
     const minX = Math.max(min.x, -LOCAL_INDEX_KEY_BIAS);
@@ -7397,6 +7399,11 @@ function findFirstSweepHit(position, movement, sphereOffsets, boxes, accept) {
   return first;
 }
 function sweepSphereAgainstAabb(origin, movement, radius, box2) {
+  const broadphaseRadius = radius + COLLISION_EPSILON + 1e-7;
+  const endX = origin.x + movement.x;
+  const endY = origin.y + movement.y;
+  const endZ = origin.z + movement.z;
+  if (Math.max(origin.x, endX) + broadphaseRadius < box2.bounds.min.x || Math.min(origin.x, endX) - broadphaseRadius > box2.bounds.max.x || Math.max(origin.y, endY) + broadphaseRadius < box2.bounds.min.y || Math.min(origin.y, endY) - broadphaseRadius > box2.bounds.max.y || Math.max(origin.z, endZ) + broadphaseRadius < box2.bounds.min.z || Math.min(origin.z, endZ) - broadphaseRadius > box2.bounds.max.z) return void 0;
   const times = [0, 1];
   addAxisBreakpoints(times, origin.x, movement.x, box2.bounds.min.x, box2.bounds.max.x);
   addAxisBreakpoints(times, origin.y, movement.y, box2.bounds.min.y, box2.bounds.max.y);
@@ -7954,6 +7961,7 @@ findSupportAt_fn = function(feet, contraption, supportAbove = MOUNT_SUPPORT_ABOV
   if (feet.x < bounds.min.x - MOUNT_SUPPORT_RADIUS || feet.x > bounds.max.x + MOUNT_SUPPORT_RADIUS || feet.z < bounds.min.z - MOUNT_SUPPORT_RADIUS || feet.z > bounds.max.z + MOUNT_SUPPORT_RADIUS || feet.y < bounds.min.y - MOUNT_SUPPORT_BELOW || feet.y > bounds.max.y + supportAbove) return void 0;
   let best;
   const localCenterFeet = contraption.body.worldPointToLocal(feet);
+  let contraptionBasis;
   let contraptionUp;
   for (const offset of sampleOffsets) {
     const point = { x: feet.x + offset.x, z: feet.z + offset.z };
@@ -7975,7 +7983,7 @@ findSupportAt_fn = function(feet, contraption, supportAbove = MOUNT_SUPPORT_ABOV
       if (!best || raySample.worldPoint.y > best.worldPoint.y) best = raySample;
       continue;
     }
-    const localFeet = contraption.body.worldPointToLocal({
+    const localFeet = contraptionBasis ? offsetLocalPoint(localCenterFeet, contraptionBasis, offset) : contraption.body.worldPointToLocal({
       x: point.x,
       y: feet.y,
       z: point.z
@@ -7996,7 +8004,7 @@ findSupportAt_fn = function(feet, contraption, supportAbove = MOUNT_SUPPORT_ABOV
       for (const box2 of getLocalCollisionBoxes(block, true)) {
         const candidate = getTopSurface(contraption, localFeet, box2, point);
         if (!candidate || candidate.worldPoint.y > feet.y + supportAbove || candidate.worldPoint.y < feet.y - MOUNT_SUPPORT_BELOW) continue;
-        const normal = contraptionUp ?? (contraptionUp = getContraptionBasis(contraption).y);
+        const normal = contraptionUp ?? (contraptionUp = (contraptionBasis ?? (contraptionBasis = getContraptionBasis(contraption))).y);
         if (!isMountSupportNormal(normal)) continue;
         if (!best || candidate.worldPoint.y > best.worldPoint.y) {
           best = {
@@ -8174,17 +8182,33 @@ function getPlayerFeet(player) {
 function findWorldSupportBelowFeet(dimension, player, getBlockProperties) {
   const feet = getPlayerFeet(player);
   const footY = Math.floor(feet.y - SUPPORT_EPSILON);
+  const blockCache = /* @__PURE__ */ new Map();
+  const shapeCache = /* @__PURE__ */ new Map();
   for (const offset of MOUNT_WORLD_SUPPORT_SAMPLE_OFFSETS) {
-    const block = safeGetBlock(dimension, {
-      x: Math.floor(feet.x + offset.x),
-      y: footY,
-      z: Math.floor(feet.z + offset.z)
-    });
+    const x = Math.floor(feet.x + offset.x);
+    const z = Math.floor(feet.z + offset.z);
+    const key = `${x},${footY},${z}`;
+    let block;
+    if (blockCache.has(key)) block = blockCache.get(key);
+    else {
+      block = safeGetBlock(dimension, { x, y: footY, z });
+      blockCache.set(key, block);
+    }
     if (!block || block.isAir || block.isLiquid) continue;
-    const configuredShape = getBlockProperties(block).collisionShape;
-    if (configuredShape === "none") continue;
-    if (configuredShape === "full") return block.location.y + 1;
-    const shape = configuredShape === void 0 ? resolveBlockCollisionShape(block) : configuredShapeToShape(configuredShape);
+    let shape = shapeCache.get(key);
+    if (!shape) {
+      const configuredShape = getBlockProperties(block).collisionShape;
+      if (configuredShape === "none") {
+        shape = { kind: "none", shapes: [] };
+      } else if (configuredShape === "full") {
+        shape = { kind: "full", shapes: [] };
+      } else {
+        shape = configuredShape === void 0 ? resolveBlockCollisionShape(block) : configuredShapeToShape(configuredShape);
+      }
+      shapeCache.set(key, shape);
+    }
+    if (shape.kind === "none") continue;
+    if (shape.kind === "full") return block.location.y + 1;
     const surfaceY = getWorldBlockSurfaceY(block, {
       x: feet.x + offset.x,
       y: feet.y,
@@ -8193,6 +8217,13 @@ function findWorldSupportBelowFeet(dimension, player, getBlockProperties) {
     if (surfaceY !== void 0) return surfaceY;
   }
   return void 0;
+}
+function offsetLocalPoint(center, basis, offset) {
+  return {
+    x: center.x + offset.x * basis.x.x + offset.z * basis.x.z,
+    y: center.y + offset.x * basis.y.x + offset.z * basis.y.z,
+    z: center.z + offset.x * basis.z.x + offset.z * basis.z.z
+  };
 }
 function configuredShapeToShape(shape) {
   if (shape === "none") return { kind: "none", shapes: [] };

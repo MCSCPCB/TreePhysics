@@ -14,7 +14,8 @@ import type { PhysicsContraption, PhysicsContraptionBlock } from "@src/Physics";
 import {
   getContraptionBasis,
   getLocalCollisionBoxes,
-  type LocalBox
+  type LocalBox,
+  type OrthonormalBasis
 } from "@src/content/contraption/interaction/ContactGeometry";
 import {
   resolveBlockCollisionShape,
@@ -674,6 +675,7 @@ export class MountObb {
 
     let best: MountSupport | undefined;
     const localCenterFeet = contraption.body.worldPointToLocal(feet);
+    let contraptionBasis: OrthonormalBasis | undefined;
     let contraptionUp: Vector3 | undefined;
     for (const offset of sampleOffsets) {
       const point = { x: feet.x + offset.x, z: feet.z + offset.z };
@@ -703,11 +705,17 @@ export class MountObb {
         continue;
       }
 
-      const localFeet = contraption.body.worldPointToLocal({
-        x: point.x,
-        y: feet.y,
-        z: point.z
-      });
+      // Once a fallback sample has produced a candidate, reuse the rigid
+      // body's basis to transform the remaining nearby offsets. This avoids
+      // repeating the full world-to-local quaternion operation for each of the
+      // five support samples while retaining the original sample order.
+      const localFeet = contraptionBasis
+        ? offsetLocalPoint(localCenterFeet, contraptionBasis, offset)
+        : contraption.body.worldPointToLocal({
+            x: point.x,
+            y: feet.y,
+            z: point.z
+          });
       const blocks = contraption.getBlocksInLocalBounds(
         {
           x: localFeet.x - MOUNT_SUPPORT_RADIUS,
@@ -726,7 +734,9 @@ export class MountObb {
           if (!candidate
             || candidate.worldPoint.y > feet.y + supportAbove
             || candidate.worldPoint.y < feet.y - MOUNT_SUPPORT_BELOW) continue;
-          const normal = contraptionUp ??= getContraptionBasis(contraption).y;
+          const normal = contraptionUp ??= (
+            contraptionBasis ??= getContraptionBasis(contraption)
+          ).y;
           if (!isMountSupportNormal(normal)) continue;
           if (!best || candidate.worldPoint.y > best.worldPoint.y) {
             best = {
@@ -968,20 +978,39 @@ function findWorldSupportBelowFeet(
 ): number | undefined {
   const feet = getPlayerFeet(player);
   const footY = Math.floor(feet.y - SUPPORT_EPSILON);
+  // The nine support offsets intentionally remain distinct for partial block
+  // surfaces, but several offsets commonly land in the same block column.
+  // Share the native block read and collision-shape resolution within this
+  // query while evaluating each sample point in its original order.
+  const blockCache = new Map<string, Block | undefined>();
+  const shapeCache = new Map<string, BlockCollisionShape>();
   for (const offset of MOUNT_WORLD_SUPPORT_SAMPLE_OFFSETS) {
-    const block = safeGetBlock(dimension, {
-      x: Math.floor(feet.x + offset.x),
-      y: footY,
-      z: Math.floor(feet.z + offset.z)
-    });
+    const x = Math.floor(feet.x + offset.x);
+    const z = Math.floor(feet.z + offset.z);
+    const key = `${x},${footY},${z}`;
+    let block: Block | undefined;
+    if (blockCache.has(key)) block = blockCache.get(key);
+    else {
+      block = safeGetBlock(dimension, { x, y: footY, z });
+      blockCache.set(key, block);
+    }
     if (!block || block.isAir || block.isLiquid) continue;
-    const configuredShape = getBlockProperties(block).collisionShape;
-    if (configuredShape === "none") continue;
-    if (configuredShape === "full") return block.location.y + 1;
-
-    const shape = configuredShape === undefined
-      ? resolveBlockCollisionShape(block)
-      : configuredShapeToShape(configuredShape);
+    let shape = shapeCache.get(key);
+    if (!shape) {
+      const configuredShape = getBlockProperties(block).collisionShape;
+      if (configuredShape === "none") {
+        shape = { kind: "none", shapes: [] };
+      } else if (configuredShape === "full") {
+        shape = { kind: "full", shapes: [] };
+      } else {
+        shape = configuredShape === undefined
+          ? resolveBlockCollisionShape(block)
+          : configuredShapeToShape(configuredShape);
+      }
+      shapeCache.set(key, shape);
+    }
+    if (shape.kind === "none") continue;
+    if (shape.kind === "full") return block.location.y + 1;
     const surfaceY = getWorldBlockSurfaceY(block, {
       x: feet.x + offset.x,
       y: feet.y,
@@ -990,6 +1019,18 @@ function findWorldSupportBelowFeet(
     if (surfaceY !== undefined) return surfaceY;
   }
   return undefined;
+}
+
+function offsetLocalPoint(
+  center: Vector3,
+  basis: OrthonormalBasis,
+  offset: SupportSampleOffset
+): Vector3 {
+  return {
+    x: center.x + offset.x * basis.x.x + offset.z * basis.x.z,
+    y: center.y + offset.x * basis.y.x + offset.z * basis.y.z,
+    z: center.z + offset.x * basis.z.x + offset.z * basis.z.z
+  };
 }
 
 function configuredShapeToShape(

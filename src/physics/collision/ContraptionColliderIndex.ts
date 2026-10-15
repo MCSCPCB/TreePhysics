@@ -21,6 +21,7 @@ export class ContraptionCollisionSnapshotIndex {
   }
 
   query(contraptionBounds: WorldBounds, bodyVelocity: Vector3): ObbEntitySnapshot[] {
+    if (this.#cells.size === 0) return [];
     const bounds = createMovingContraptionBounds(contraptionBounds, bodyVelocity);
     const min = indexedCellCoordinate(bounds.min, PLAYER_INDEX_CELL_SIZE);
     const max = indexedCellCoordinate(bounds.max, PLAYER_INDEX_CELL_SIZE);
@@ -69,6 +70,7 @@ export class LocalCollisionBoxIndex {
   }
 
   query(bounds: WorldBounds, output: Set<CollisionBoxState>): void {
+    if (this.#cells.size === 0) return;
     const min = cellCoordinate(bounds.min);
     const max = cellCoordinate(bounds.max);
     const minX = Math.max(min.x, -LOCAL_INDEX_KEY_BIAS);

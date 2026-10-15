@@ -363,6 +363,23 @@ function sweepSphereAgainstAabb(
   radius: number,
   box: LocalCollisionBox
 ): SphereSweepHit | undefined {
+  // The exact solver below splits the path at every AABB face and solves a
+  // quadratic on each interval. Reject a swept sphere whose conservative
+  // path bounds are already disjoint; the small expansion covers the same
+  // squared-distance tolerance used by the exact endpoint checks.
+  const broadphaseRadius = radius + COLLISION_EPSILON + 1e-7;
+  const endX = origin.x + movement.x;
+  const endY = origin.y + movement.y;
+  const endZ = origin.z + movement.z;
+  if (
+    Math.max(origin.x, endX) + broadphaseRadius < box.bounds.min.x
+    || Math.min(origin.x, endX) - broadphaseRadius > box.bounds.max.x
+    || Math.max(origin.y, endY) + broadphaseRadius < box.bounds.min.y
+    || Math.min(origin.y, endY) - broadphaseRadius > box.bounds.max.y
+    || Math.max(origin.z, endZ) + broadphaseRadius < box.bounds.min.z
+    || Math.min(origin.z, endZ) - broadphaseRadius > box.bounds.max.z
+  ) return undefined;
+
   const times = [0, 1];
   addAxisBreakpoints(times, origin.x, movement.x, box.bounds.min.x, box.bounds.max.x);
   addAxisBreakpoints(times, origin.y, movement.y, box.bounds.min.y, box.bounds.max.y);
