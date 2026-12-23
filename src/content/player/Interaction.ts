@@ -75,7 +75,7 @@ import {
 const PLACE_ACTION_DEDUP_WINDOW_TICKS = 1;
 // Only unprepared interaction/Build signals expire, never a prepared carrier.
 const PLACE_SIGNAL_PAIR_WINDOW_TICKS = 5;
-const DRAG_ITEM_TYPE_ID = "minecraft:slime_ball";
+const DRAG_ITEM_TYPE_IDS = new Set(["minecraft:slime_ball", "minecraft:honey_bottle"]);
 
 interface DragSession {
   contraption: PhysicsContraption;
@@ -297,7 +297,7 @@ export class PlayerInteractionController {
     handler.setNativeInteractionGuard?.((player, contraption, block) => {
       if (!this.#canInteract(player) || player.isSneaking) return false;
       const itemStack = this.#getSelectedItem(player);
-      if (itemStack?.typeId === DRAG_ITEM_TYPE_ID) {
+      if (itemStack && DRAG_ITEM_TYPE_IDS.has(itemStack.typeId)) {
         // Some devices send both events for one click. Share the same toggle gate.
         this.#handleItemUse({ source: player, itemStack, cancel: false });
         return false;
@@ -495,13 +495,13 @@ export class PlayerInteractionController {
 
   #handleItemUse(event: Pick<ItemUseBeforeEvent, "source" | "itemStack" | "cancel">): void {
     const player = event.source;
-    const heldItemIsSlimeBall = event.itemStack.typeId === DRAG_ITEM_TYPE_ID;
+    const isDragItem = DRAG_ITEM_TYPE_IDS.has(event.itemStack.typeId);
     if (this.#queueTreeItemUse(player, event.itemStack.typeId)) {
       event.cancel = true;
       return;
     }
     if (
-      !heldItemIsSlimeBall
+      !isDragItem
       && !player.isSneaking
       && this.#canInteract(player)
       && this.#tryPlayerStandingInteraction(player)
@@ -521,9 +521,8 @@ export class PlayerInteractionController {
       return;
     }
     if (!this.#canInteract(player)) return;
-    const inputMode = player.inputInfo.lastInputModeUsed;
-    if (shouldPrioritizeFoodUse(player, event.itemStack, inputMode === InputMode.Touch)) return;
-    if (!player.isSneaking && heldItemIsSlimeBall) {
+    // A missed grab must leave the honey bottle available for drinking.
+    if (!player.isSneaking && isDragItem) {
       const dragTarget = this.#raycastPlayerAssemblies(player, INTERACTION_REACH);
       if (
         resolveDragItemUseAction(false, dragTarget !== undefined) !== "acquire"
@@ -547,6 +546,8 @@ export class PlayerInteractionController {
       dragTarget.contraption.body.wakeUp();
       return;
     }
+    const inputMode = player.inputInfo.lastInputModeUsed;
+    if (shouldPrioritizeFoodUse(player, event.itemStack, inputMode === InputMode.Touch)) return;
     const target = this.#outlines.captureActionTarget(player);
     if (!target) return;
     if (inputMode === InputMode.Touch) {
@@ -611,7 +612,7 @@ export class PlayerInteractionController {
     const itemStack = swap ? this.#getSelectedItem(player) : event.heldItemStack ?? this.#getSelectedItem(player);
     if (
       !player.isSneaking
-      && (!itemStack || itemStack.typeId === DRAG_ITEM_TYPE_ID)
+      && (!itemStack || DRAG_ITEM_TYPE_IDS.has(itemStack.typeId))
     ) {
       if (
         !itemStack
@@ -998,7 +999,8 @@ export class PlayerInteractionController {
         handler.syncTarget(player, undefined, undefined);
         continue;
       }
-      if (this.#getSelectedItem(player)?.typeId === DRAG_ITEM_TYPE_ID) {
+      const itemStack = this.#getSelectedItem(player);
+      if (itemStack && DRAG_ITEM_TYPE_IDS.has(itemStack.typeId)) {
         handler.syncTarget(player, undefined, undefined);
         continue;
       }

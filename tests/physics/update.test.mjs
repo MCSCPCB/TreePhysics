@@ -64,6 +64,21 @@ test("subtrees inherit three poses, same-hemisphere quaternions and swept bounds
 });
 
 for (const mode of input.modes) {
+  test(`${mode} honey bottles drag on hit and allow drinking on a miss`, () => {
+    const f = input.fixture(mode);
+    f.b.item = { typeId: "minecraft:honey_bottle",
+      getComponent: id => id === "minecraft:food" ? { canAlwaysEat: true } : undefined };
+    assert.equal(f.act("IE"), "xx");
+    assert.ok(f.drag());
+    f.tick();
+    assert.equal(f.act("EI"), "xx");
+    assert.ok(!f.drag());
+    f.b.wall = true;
+    f.tick();
+    assert.equal(f.act("I"), "o");
+    assert.ok(!f.drag());
+  });
+
   test(`${mode} slime input has priority over another player's open inventory`, () => {
     for (const gesture of ["E", "I", "EI", "IE", "EE", "II", "EII"]) {
       const f = input.fixture(mode);

@@ -22307,7 +22307,7 @@ function isNegligibleVector2(value) {
 // src/content/player/Interaction.ts
 var PLACE_ACTION_DEDUP_WINDOW_TICKS = 1;
 var PLACE_SIGNAL_PAIR_WINDOW_TICKS = 5;
-var DRAG_ITEM_TYPE_ID = "minecraft:slime_ball";
+var DRAG_ITEM_TYPE_IDS = /* @__PURE__ */ new Set(["minecraft:slime_ball", "minecraft:honey_bottle"]);
 function placeActionsMatch(first, second) {
   return first !== void 0 && second !== void 0 && Math.abs(first.originTick - second.originTick) <= PLACE_SIGNAL_PAIR_WINDOW_TICKS && first.slot === second.slot && first.itemTypeId === second.itemTypeId && first.target.contraptionId === second.target.contraptionId && first.target.blockKey === second.target.blockKey && first.target.face === second.target.face;
 }
@@ -22390,7 +22390,7 @@ var PlayerInteractionController = class {
     handler.setNativeInteractionGuard?.((player, contraption, block) => {
       if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.isSneaking) return false;
       const itemStack = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
-      if (itemStack?.typeId === DRAG_ITEM_TYPE_ID) {
+      if (itemStack && DRAG_ITEM_TYPE_IDS.has(itemStack.typeId)) {
         __privateMethod(this, _PlayerInteractionController_instances, handleItemUse_fn).call(this, { source: player, itemStack, cancel: false });
         return false;
       }
@@ -22617,12 +22617,12 @@ queueTreeItemUse_fn = function(player, item) {
 };
 handleItemUse_fn = function(event) {
   const player = event.source;
-  const heldItemIsSlimeBall = event.itemStack.typeId === DRAG_ITEM_TYPE_ID;
+  const isDragItem = DRAG_ITEM_TYPE_IDS.has(event.itemStack.typeId);
   if (__privateMethod(this, _PlayerInteractionController_instances, queueTreeItemUse_fn).call(this, player, event.itemStack.typeId)) {
     event.cancel = true;
     return;
   }
-  if (!heldItemIsSlimeBall && !player.isSneaking && __privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) && __privateMethod(this, _PlayerInteractionController_instances, tryPlayerStandingInteraction_fn).call(this, player)) {
+  if (!isDragItem && !player.isSneaking && __privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) && __privateMethod(this, _PlayerInteractionController_instances, tryPlayerStandingInteraction_fn).call(this, player)) {
     __privateMethod(this, _PlayerInteractionController_instances, claimStandingChestGesture_fn).call(this, player);
     return;
   }
@@ -22638,9 +22638,7 @@ handleItemUse_fn = function(event) {
     return;
   }
   if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player)) return;
-  const inputMode = player.inputInfo.lastInputModeUsed;
-  if (shouldPrioritizeFoodUse(player, event.itemStack, inputMode === InputMode2.Touch)) return;
-  if (!player.isSneaking && heldItemIsSlimeBall) {
+  if (!player.isSneaking && isDragItem) {
     const dragTarget = __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH);
     if (resolveDragItemUseAction(false, dragTarget !== void 0) !== "acquire" || !dragTarget) return;
     event.cancel = true;
@@ -22661,6 +22659,8 @@ handleItemUse_fn = function(event) {
     dragTarget.contraption.body.wakeUp();
     return;
   }
+  const inputMode = player.inputInfo.lastInputModeUsed;
+  if (shouldPrioritizeFoodUse(player, event.itemStack, inputMode === InputMode2.Touch)) return;
   const target = __privateGet(this, _outlines).captureActionTarget(player);
   if (!target) return;
   if (inputMode === InputMode2.Touch) {
@@ -22706,7 +22706,7 @@ handleSwing_fn = function(event) {
     if (!__privateGet(this, _swaps).delete(player.id) || !restored) return;
   }
   const itemStack = swap ? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player) : event.heldItemStack ?? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
-  if (!player.isSneaking && (!itemStack || itemStack.typeId === DRAG_ITEM_TYPE_ID)) {
+  if (!player.isSneaking && (!itemStack || DRAG_ITEM_TYPE_IDS.has(itemStack.typeId))) {
     if (!itemStack && (swingSource === EntitySwingSource.Attack || swingSource === EntitySwingSource.Mine)) {
       __privateMethod(this, _PlayerInteractionController_instances, applyAttackImpulse_fn).call(this, player);
     }
@@ -22978,7 +22978,8 @@ syncStandingInteractionTargets_fn = function() {
       handler.syncTarget(player, void 0, void 0);
       continue;
     }
-    if (__privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player)?.typeId === DRAG_ITEM_TYPE_ID) {
+    const itemStack = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+    if (itemStack && DRAG_ITEM_TYPE_IDS.has(itemStack.typeId)) {
       handler.syncTarget(player, void 0, void 0);
       continue;
     }
