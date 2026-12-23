@@ -41,7 +41,7 @@
         "events": {
           "default": "",
           "fall": {
-            "sounds": "treephysics.empty",
+            "sound": "treephysics.empty",
             "volume": 0.0
           },
           "step": {
@@ -65,6 +65,13 @@
   "entity_sounds": {
     "entities": {
       "treephysics:chest": {
+        "events": {
+          "hurt": "treephysics.empty",
+          "death": "treephysics.empty"
+        }
+      },
+      "treephysics:interaction_placement_storage": {
+        "volume": 0,
         "events": {
           "hurt": "treephysics.empty",
           "death": "treephysics.empty"

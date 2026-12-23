@@ -19,6 +19,7 @@ export interface ContraptionGridRaycastHit {
 export interface ContraptionGridRaycastOptions {
   /** Ignore the starting cell when the ray origin is strictly inside its unit AABB. */
   readonly skipContainingCell?: boolean;
+  readonly selection?: boolean;
 }
 
 /** Traverse integer-centered contraption cells without scanning the complete block array. */
@@ -66,7 +67,7 @@ export function raycastContraptionGrid(
     // may opt out of that zero-distance hit so the crosshair reaches the next cell.
     const block = step === 0 && skipStartingCell ? undefined : blockAt(x, y, z);
     if (block) {
-      const hit = rayUnitAabbHit(origin, ray, x, y, z, maximumDistance);
+      const hit = rayCellHit(origin, ray, x, y, z, maximumDistance, block, options?.selection);
       if (hit) {
         return {
           block,
@@ -122,13 +123,15 @@ function firstBoundaryDistance(
 // Slab test tracking the entry normal. contraption-spatial-index.ts
 // rayIntersectsAabb runs the same axis-by-axis slab sequence as a boolean-only
 // prefilter; keep the arithmetic of the two in sync.
-function rayUnitAabbHit(
+function rayCellHit(
   origin: Vector3,
   direction: Vector3,
   x: number,
   y: number,
   z: number,
-  maximumDistance: number
+  maximumDistance: number,
+  block: PhysicsContraptionBlock,
+  selection?: boolean
 ): { readonly distance: number; readonly normal: Vector3 } | undefined {
   let near = 0;
   let far = maximumDistance;
@@ -138,6 +141,16 @@ function rayUnitAabbHit(
   let normal = dominantOppositeNormal(direction);
   const min = { x: x - 0.5, y: y - 0.5, z: z - 0.5 };
   const max = { x: x + 0.5, y: y + 0.5, z: z + 0.5 };
+  if (block.typeId === "minecraft:shelf_mushroom" && Array.isArray(block.collisionShape)) {
+    // The cap's selection box excludes the invisible lower part of its collision box.
+    const box = block.collisionShape[0]!;
+    min.x += box.min.x;
+    min.y += selection ? ((block.visual?.state ?? 0) >= 4 ? 6 : 8) / 16 : box.min.y;
+    min.z += box.min.z;
+    max.x = x - 0.5 + box.max.x;
+    max.y = y - 0.5 + box.max.y;
+    max.z = z - 0.5 + box.max.z;
+  }
   for (const axis of AXES) {
     const component = direction[axis];
     if (Math.abs(component) < DIRECTION_EPSILON) {

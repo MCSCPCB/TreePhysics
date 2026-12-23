@@ -6,6 +6,8 @@ import type { PhysicsContraptionBlock, PhysicsContraptionFoliageTint } from "@sr
 import {
   CUBE_FRAGMENT_ENTITY_TYPE_ID,
   ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID,
+  LOG_FRAGMENT_ENTITY_TYPE_ID,
+  TALL_LOG_FRAGMENT_ENTITY_TYPE_ID,
   packFragments,
   readCubeBlockFragmentSlot,
   replaceAttachmentDescriptorState,
@@ -21,6 +23,7 @@ import {
   encodeFragmentFamily,
   encodeLogFragmentModes,
   getPackedFragmentOrigin,
+  getPackedFragmentOriginFromAnchor,
   isLeafFragmentEntityTypeId,
   logFragmentModes,
   packAttachmentOriginY
@@ -89,6 +92,8 @@ export class FragmentRenderer implements ContraptionRenderer {
   readonly #body: ContraptionRenderBody;
   readonly #foliageTint: PhysicsContraptionFoliageTint;
   readonly #fragments: LiveFragment[] = [];
+  readonly #tags: readonly string[];
+  #reserved?: Map<PackedFragment, LiveFragment>;
   readonly #fragmentByEntityId = new Map<string, LiveFragment>();
   readonly #onEntityAdded?: (entityId: string) => void;
   readonly #onEntityRemoved?: (entityId: string) => void;
@@ -112,6 +117,9 @@ export class FragmentRenderer implements ContraptionRenderer {
   readonly supportsBlockAddition = true;
 
   get initialPoseDeferred(): boolean { return this.#initialPoseDeferred; }
+  get hasPendingVisualRiders(): boolean {
+    return this.#carriers.some(c => !c.dedicatedToPersistentRiders && c.pendingRiderIds.size > 0);
+  }
   get visualRotation(): Readonly<Vector3> { return this.#publishedVisualRotation; }
   get visualAnchorLocal(): Vector3 { return { ...this.#visualAnchor }; }
 
@@ -122,8 +130,11 @@ export class FragmentRenderer implements ContraptionRenderer {
     foliageTint: PhysicsContraptionFoliageTint,
     onEntityRemoved: ((entityId: string) => void) | undefined,
     visualAnchor: Vector3,
-    onEntityAdded: ((entityId: string) => void) | undefined
+    onEntityAdded: ((entityId: string) => void) | undefined,
+    tags: readonly string[] = [],
+    source?: FragmentRenderer
   ) {
+    this.#tags = tags;
     this.#body = body;
     this.#foliageTint = foliageTint;
     this.#onEntityAdded = onEntityAdded;
@@ -132,11 +143,104 @@ export class FragmentRenderer implements ContraptionRenderer {
     this.#visualAnchor = { ...visualAnchor };
     this.#initialPoseDeferred = true;
     try {
-      this.#createFragments(fragments);
+      // Staging must not modify the parent. A failed save simply discards
+      // this renderer, with all original riders and tags still in place.
+      if (source && source.#poseReady && !source.#knownIntegrityFailure
+        && vectorsEqual(source.#visualAnchor, visualAnchor)) {
+        for (const packed of fragments) {
+          const old = source.#unchangedFragment(packed, foliageTint);
+          if (old) (this.#reserved ??= new Map()).set(packed, old);
+        }
+      }
+      if (this.#reserved) {
+        this.#createCarrier(false);
+        this.#createFragments(fragments.filter(p => !this.#reserved!.has(p)));
+      } else this.#createFragments(fragments);
     } catch (error) {
       this.remove();
       throw error;
     }
+  }
+
+  #unchangedFragment(packed: PackedFragment, tint: PhysicsContraptionFoliageTint): LiveFragment | undefined {
+    if (!packed.assignments.length || packed.entityTypeId === CUBE_FRAGMENT_ENTITY_TYPE_ID
+      || packed.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID) return undefined;
+    const old = this.#assignments.get(packed.assignments[0]!.blockKey)?.fragment;
+    if (!old || !old.entity.isValid || old.entityTypeId !== packed.entityTypeId
+      || old.family !== packed.family || old.allBark !== packed.allBark
+      || old.blockCount !== packed.blockCount || old.words.length !== packed.words.length
+      || !vectorsEqual(old.anchorLocalLocation, packed.anchorLocalLocation)
+      || old.words.some((word, i) => word !== packed.words[i])) return undefined;
+    const carrier = this.#carrierByFragmentId.get(old.entity.id);
+    if (!carrier?.entity.isValid || carrier.pendingRiderIds.has(old.entity.id)) return undefined;
+    if (isLeafFragmentEntityTypeId(old.entityTypeId)
+      && packFragmentFoliageTint(packed, tint) !== packFragmentFoliageTint(packed, this.#foliageTint)) return undefined;
+    for (const slot of packed.assignments) {
+      const live = this.#assignments.get(slot.blockKey);
+      if (live?.fragment !== old || live.assignment.slot !== slot.slot) return undefined;
+    }
+    return old;
+  }
+
+  get reservedEntityIds(): readonly string[] {
+    return this.#reserved ? Array.from(this.#reserved.values(), f => f.entity.id) : [];
+  }
+
+  commitSplit(source: FragmentRenderer): boolean {
+    const reserved = this.#reserved;
+    if (!reserved) return false;
+    this.#reserved = undefined;
+    for (const [packed, old] of reserved) {
+      try {
+        this.#appendFragments([packed], source, old);
+      } catch {
+        // The durable child is authoritative now. Leave failed transfers
+        // with the retiring parent and use the ordinary first-pose gate.
+        try { this.#appendFragments([packed]); }
+        catch { this.#knownIntegrityFailure = true; }
+      }
+    }
+    return true;
+  }
+
+  #transfer(fragment: LiveFragment, packed: PackedFragment, destination: LiveFragmentCarrier,
+    tags: readonly string[]): void {
+    const entity = fragment.entity, id = entity.id;
+    const carrier = this.#carrierByFragmentId.get(id);
+    const from = carrier?.entity.getComponent("minecraft:rideable");
+    const to = destination.entity.getComponent("minecraft:rideable");
+    if (!carrier || !from || !to || !entity.isValid || this.#fragmentByEntityId.get(id) !== fragment) {
+      throw new Error("Split source unavailable.");
+    }
+    const added: string[] = [], removed: string[] = [];
+    let ejected = false;
+    try {
+      for (const tag of tags) {
+        if (this.#tags.includes(tag)) continue;
+        if (!entity.addTag(tag)) throw new Error("Split tag unavailable.");
+        added.push(tag);
+      }
+      for (const tag of this.#tags) {
+        if (tags.includes(tag)) continue;
+        if (!entity.removeTag(tag)) throw new Error("Could not release parent tag.");
+        removed.push(tag);
+      }
+      from.ejectRider(entity);
+      ejected = true;
+      if (!to.addRider(entity)) throw new Error("Could not transfer fragment.");
+    } catch (error) {
+      // The old entity remains owned by the retiring parent until handoff.
+      for (const tag of added) try { entity.removeTag(tag); } catch {}
+      for (const tag of removed) try { entity.addTag(tag); } catch {}
+      if (ejected) try { from.addRider(entity); } catch {}
+      throw error;
+    }
+    for (const slot of packed.assignments) this.#assignments.delete(slot.blockKey);
+    this.#fragments.splice(this.#fragments.indexOf(fragment), 1);
+    this.#fragmentByEntityId.delete(id);
+    this.#carrierByFragmentId.delete(id);
+    carrier.fragmentIds.delete(id);
+    this.#onEntityRemoved?.(id);
   }
 
   get entityCount(): number {
@@ -243,6 +347,32 @@ export class FragmentRenderer implements ContraptionRenderer {
         encodeLogFragmentModes(fragment.logModes, ready)
       );
     }
+  }
+
+  setLogBlockVisualState(blockKey: string, state: number): boolean {
+    const live = this.#assignments.get(blockKey);
+    if (!live) return false;
+    const { assignment, fragment } = live;
+    if (fragment.entityTypeId !== LOG_FRAGMENT_ENTITY_TYPE_ID
+      && fragment.entityTypeId !== TALL_LOG_FRAGMENT_ENTITY_TYPE_ID) return false;
+    if (!fragment.entity.isValid) {
+      this.#knownIntegrityFailure = true;
+      return false;
+    }
+    const { word, shift } = assignment;
+    const next = (fragment.words[word]! & ~(7 << shift)) | (state << shift);
+    if (next === fragment.words[word]) return true;
+    fragment.entity.setProperty(`treephysics:s${word}`, next);
+    fragment.words[word] = next;
+    this.#updateLogModes(fragment);
+    return true;
+  }
+
+  #updateLogModes(fragment: LiveFragment): void {
+    const modes = logFragmentModes(fragment.words, fragment.allBark);
+    if (modes === fragment.logModes) return;
+    fragment.entity.setProperty("treephysics:modes", encodeLogFragmentModes(modes, this.#poseReady));
+    fragment.logModes = modes;
   }
 
   /** Update one packed attachment slot without rebuilding its fragment. */
@@ -410,14 +540,7 @@ export class FragmentRenderer implements ContraptionRenderer {
         fragment.entityTypeId !== CUBE_FRAGMENT_ENTITY_TYPE_ID
         && !isLeafFragmentEntityTypeId(fragment.entityTypeId)
       ) {
-        const modes = logFragmentModes(fragment.words, fragment.allBark);
-        if (modes !== fragment.logModes) {
-          fragment.logModes = modes;
-          fragment.entity.setProperty(
-            "treephysics:modes",
-            encodeLogFragmentModes(modes, this.#poseReady)
-          );
-        }
+        this.#updateLogModes(fragment);
       }
     }
     for (const fragment of emptyFragments) this.#removeFragment(fragment);
@@ -547,10 +670,35 @@ export class FragmentRenderer implements ContraptionRenderer {
     }
   }
 
-  /** Rebuilds anchor-relative visuals when an edit removes the current anchor. */
-  rebaseVisualAnchor(blocks: readonly PhysicsContraptionBlock[]): void {
+  /** Preserve existing native mounts when the client compensates carrier
+   * motion. Preflight every packed offset before writing a single property. */
+  rebaseVisualAnchor(blocks: readonly PhysicsContraptionBlock[], canCompensatePosition = false): boolean {
     const nextAnchor = findContraptionVisualAnchor(blocks);
-    if (!nextAnchor || vectorsEqual(nextAnchor, this.#visualAnchor)) return;
+    if (!nextAnchor || vectorsEqual(nextAnchor, this.#visualAnchor)) return false;
+    if (canCompensatePosition && this.#poseReady) {
+      let origins;
+      try {
+        origins = this.#fragments.map(fragment =>
+          getPackedFragmentOriginFromAnchor(fragment.anchorLocalLocation, nextAnchor));
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        // Repacking can move a sparse fragment's origin back into range.
+      }
+      if (origins) {
+        this.#visualAnchor = { ...nextAnchor };
+        for (let i = 0; i < this.#fragments.length; i++) {
+          const fragment = this.#fragments[i]!;
+          const origin = origins[i]!;
+          fragment.originY = origin.y;
+          fragment.entity.setProperty("treephysics:origin_xz", origin.xz);
+          fragment.entity.setProperty("treephysics:origin_y",
+            fragment.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID
+              ? packAttachmentOriginY(origin.y, fragment.attachmentFamilyMask, true)
+              : origin.y);
+        }
+        return true;
+      }
+    }
     const fragments = packFragments(blocks);
     if (!fragments) {
       throw new Error("A fragment contraption cannot change renderer during an in-place edit.");
@@ -582,13 +730,14 @@ export class FragmentRenderer implements ContraptionRenderer {
       this.sync(true);
       this.releaseInitialPose();
     });
+    return true;
   }
 
   #createFragments(fragments: readonly PackedFragment[]): void {
     this.#appendFragments(fragments);
   }
 
-  #appendFragments(fragments: readonly PackedFragment[]): LiveFragment[] {
+  #appendFragments(fragments: readonly PackedFragment[], source?: FragmentRenderer, old?: LiveFragment): LiveFragment[] {
     const added: LiveFragment[] = [];
     try {
       for (const packed of fragments) {
@@ -603,27 +752,24 @@ export class FragmentRenderer implements ContraptionRenderer {
           && packed.entityTypeId !== CUBE_FRAGMENT_ENTITY_TYPE_ID
           ? logFragmentModes(packed.words, packed.allBark)
           : 0;
-        const entity = this.#spawnEntity(
+        const entity = old?.entity ?? this.#spawnEntity(
           packed.entityTypeId,
           this.#body.localPointToWorld(this.#visualAnchor)
         );
-        try {
-          initializeFragmentProperties(
-            entity,
-            packed,
-            this.#foliageTint,
-            origin,
-            familyMask,
-            modes
-          );
-          if (!rideable.addRider(entity)) {
-            throw new Error(
-              `Could not mount fragment visual ${entity.id} on carrier ${carrier.entity.id}.`
-            );
+        if (source && old) {
+          source.#transfer(old, packed, carrier, this.#tags);
+        } else {
+          try {
+            initializeFragmentProperties(entity, packed, this.#foliageTint, origin, familyMask, modes);
+            if (!rideable.addRider(entity)) {
+              throw new Error(
+                `Could not mount fragment visual ${entity.id} on carrier ${carrier.entity.id}.`
+              );
+            }
+          } catch (error) {
+            if (entity.isValid) entity.remove();
+            throw error;
           }
-        } catch (error) {
-          if (entity.isValid) entity.remove();
-          throw error;
         }
         const fragment: LiveFragment = {
           allBark: packed.allBark,
@@ -661,7 +807,9 @@ export class FragmentRenderer implements ContraptionRenderer {
       return added;
     } catch (error) {
       for (const fragment of [...added].reverse()) this.#removeFragment(fragment);
-      for (const carrier of [...this.#carriers]) this.#removeEmptyCarrier(carrier);
+      // A rejected transfer will immediately retry with a new rider. Keep
+      // its staged carrier and saved ID available for that retry.
+      if (!old) for (const carrier of [...this.#carriers]) this.#removeEmptyCarrier(carrier);
       throw error;
     }
   }
@@ -713,6 +861,7 @@ export class FragmentRenderer implements ContraptionRenderer {
   }
 
   remove(): void {
+    this.#reserved = undefined;
     for (const fragment of [...this.#fragments]) this.#removeFragment(fragment);
     for (const carrier of this.#carriers) {
       carrier.pendingRiderIds.clear();
@@ -734,6 +883,7 @@ export class FragmentRenderer implements ContraptionRenderer {
     if (!this.#body.isValid) return 0;
     const sleeping = this.#body.isSleeping === true;
     if (!force && sleeping && this.#sleepingAtLastSync) return 0;
+    force ||= sleeping;
     this.#sleepingAtLastSync = sleeping;
     const rotation = getContinuousVisualRotation(this.#body, this.#visualRotation);
     this.#visualRotation = rotation;
@@ -783,18 +933,18 @@ export class FragmentRenderer implements ContraptionRenderer {
         writes++;
       }
     }
-    for (const fragment of this.#fragments) {
-      const entity = fragment.entity;
-      if (!entity.isValid) {
-        this.#knownIntegrityFailure = true;
-        continue;
-      }
-      if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
-      if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
-      if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
-      if (pitchChanged || yawChanged || rollChanged) writes++;
-    }
     if (pitchChanged || yawChanged || rollChanged) {
+      for (const fragment of this.#fragments) {
+        const entity = fragment.entity;
+        if (!entity.isValid) {
+          this.#knownIntegrityFailure = true;
+          continue;
+        }
+        if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
+        if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
+        if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
+        writes++;
+      }
       for (const carrier of this.#carriers) {
         if (carrier.auxiliaryRiderIds.size === 0) continue;
         for (const rider of nativeRiders(carrier.entity)) {

@@ -1,0 +1,42 @@
+{
+  "format_version": "1.26.0",
+  "minecraft:block": {
+    "description": {
+      "identifier": "treephysics:interaction_placement_carrier"
+    },
+    "components": {
+      "minecraft:collision_box": false,
+      "minecraft:connection_rule": {
+        "accepts_connections_from": "none"
+      },
+      "minecraft:geometry": {
+        "identifier": "geometry.treephysics.interaction_target",
+        "bone_visibility": {
+          "block": false
+        }
+      },
+      "minecraft:item_visual": {
+        "geometry": "minecraft:geometry.full_block",
+        "material_instances": {
+          "*": {
+            "render_method": "blend",
+            "texture": "empty"
+          }
+        }
+      },
+      "minecraft:light_dampening": 0,
+      "minecraft:material_instances": {
+        "*": {
+          "render_method": "blend",
+          "texture": "empty"
+        }
+      },
+      "minecraft:selection_box": false,
+      "minecraft:tick": {
+        "interval_range": [1, 1],
+        "looping": true
+      },
+      "treephysics:placement_carrier_cleanup": {}
+    }
+  }
+}

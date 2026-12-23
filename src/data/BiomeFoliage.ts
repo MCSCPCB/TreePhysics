@@ -95,4 +95,5 @@ export const BIOME_FOLIAGE_CLIMATES: Readonly<Record<string, BiomeFoliageClimate
   "minecraft:the_end": { downfall: 0.5, temperature: 0.5 },
   "minecraft:warm_ocean": { downfall: 0.5, temperature: 0.5 },
   "minecraft:warped_forest": { downfall: 0, temperature: 2 },
+  "minecraft:dappled_forest": { downfall: 0.6, temperature: 0.6 },
 };

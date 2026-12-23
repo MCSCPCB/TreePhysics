@@ -72,8 +72,12 @@ export function attachmentFamilyMask(words: readonly number[]): number {
 }
 
 export function packAttachmentOriginY(originY: number, familyMask: number, poseReady: boolean): number {
+  // Keep the original nine family bits and pose flag at bits 11..20.
+  // Additional families continue above the flag, starting at bit 21.
+  const upperFamilies = Math.floor(familyMask / 512);
   return originY
-    + familyMask * TREE_FRAGMENT_ORIGIN_SIZE
+    + (familyMask % 512) * TREE_FRAGMENT_ORIGIN_SIZE
+    + upperFamilies * ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT * 2
     + (poseReady ? ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT : 0);
 }
 

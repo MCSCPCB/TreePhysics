@@ -3,6 +3,7 @@ import { world, type World } from "@minecraft/server";
 const DEFAULT_CHUNK_SIZE = 30000;
 
 export interface DynamicPropertyTarget {
+  getDynamicPropertyIds?(): string[];
   getDynamicProperty(identifier: string): boolean | number | string | object | undefined;
   setDynamicProperty(identifier: string, value?: boolean | number | string | object): void;
 }
@@ -27,23 +28,30 @@ export class DynamicPropertyJsonStore {
   ) {}
 
   load<T>(): T | undefined {
+    const result = this.read<T>();
+    return result.status === "ok" ? result.value : undefined;
+  }
+
+  read<T>(): { status: "missing" | "failed" } | { status: "ok"; value: T } {
     try {
-      const manifest = this.#getActiveManifest();
-      if (!manifest) return undefined;
+      const raw = this.target.getDynamicProperty(this.#manifestKey());
+      if (raw === undefined) return { status: "missing" };
+      const manifest = typeof raw === "string" && parseManifest(raw);
+      if (!manifest) return { status: "failed" };
       let json = "";
       for (let index = 0; index < manifest.chunkCount; index++) {
         const chunk = this.target.getDynamicProperty(
           this.#chunkKey(manifest.generation, index)
         );
-        if (typeof chunk !== "string") return undefined;
+        if (typeof chunk !== "string" || !chunk.length) return { status: "failed" };
         json += chunk;
       }
-      if (json.length !== manifest.byteCount) return undefined;
+      if (json.length !== manifest.byteCount) return { status: "failed" };
       const value = JSON.parse(json) as T;
       this.#lastJson = json;
-      return value;
+      return { status: "ok", value };
     } catch {
-      return undefined;
+      return { status: "failed" };
     }
   }
 
@@ -53,11 +61,14 @@ export class DynamicPropertyJsonStore {
     const chunks = splitIntoChunks(json, this.chunkSize);
 
     let previous: ActiveManifest | undefined;
-    const generation = this.#createGeneration();
+    let generation = this.#createGeneration();
+    let attemptedChunks = 0;
     try {
       previous = this.#getActiveManifest();
+      if (previous?.generation === generation) generation = this.#createGeneration();
       // The active manifest changes only after every new chunk is durable.
       for (let index = 0; index < chunks.length; index++) {
+        attemptedChunks = index + 1;
         this.target.setDynamicProperty(this.#chunkKey(generation, index), chunks[index]);
       }
       this.target.setDynamicProperty(this.#manifestKey(), serializeManifest({
@@ -65,10 +76,24 @@ export class DynamicPropertyJsonStore {
         chunkCount: chunks.length,
         generation
       }));
-      this.#lastJson = json;
     } catch {
-      return "failed";
+      if (!attemptedChunks) return "failed";
+      // A native setter can fail after applying the write. Never reclaim a
+      // published generation, or one whose commit status cannot be checked.
+      try {
+        const key = this.#manifestKey();
+        const raw = this.target.getDynamicProperty(key);
+        const active = typeof raw === "string" ? parseManifest(raw) : undefined;
+        if (active?.generation !== generation) {
+          const absent = raw === undefined && this.target.getDynamicPropertyIds?.().includes(key) === false;
+          if (absent || (active && active.generation === previous?.generation)) {
+            this.#tryDeleteGeneration(generation, attemptedChunks);
+          }
+          return "failed";
+        }
+      } catch { return "failed"; }
     }
+    this.#lastJson = json;
 
     // The new manifest is already the transaction commit point. Failure to
     // reclaim unreachable chunks must not report the committed value as failed.
@@ -138,6 +163,7 @@ function parseManifest(value: string): ActiveManifest | undefined {
   const byteCount = Number.parseInt(bytes ?? "", 10);
   if (
     !generation
+    || !/^\d+$/.test(chunks ?? "") || !/^\d+$/.test(bytes ?? "")
     || extra !== undefined
     || !Number.isFinite(chunkCount)
     || !Number.isFinite(byteCount)

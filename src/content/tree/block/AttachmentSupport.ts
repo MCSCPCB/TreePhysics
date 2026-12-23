@@ -1,5 +1,5 @@
 import type { Vector3 } from "@minecraft/server";
-import type { CapturedTreeBlock } from "@src/content/tree/block/Blocks";
+import { shelfMushroomQuarterTurns, type CapturedTreeBlock } from "@src/content/tree/block/Blocks";
 import { blockKey as locationKey } from "@src/utils/BlockKey";
 import { add } from "@src/utils/Vector3Math";
 
@@ -31,6 +31,11 @@ const HORIZONTAL_SUPPORTS = [
   { bit: 4, offset: { x: 0, y: 0, z: -1 } },
   { bit: 8, offset: { x: 1, y: 0, z: 0 } }
 ] as const;
+
+export function shelfMushroomHost(block: CapturedTreeBlock, location = block.location): Vector3 | undefined {
+  const turns = shelfMushroomQuarterTurns(block.states);
+  return turns === undefined ? undefined : add(location, HORIZONTAL_SUPPORTS[turns]!.offset);
+}
 
 /**
  * Resolves native attachment support after a structural edit. Attachment
@@ -107,6 +112,12 @@ function resolveAttachment(
   };
   const keyAt = (offset: Vector3): string => locationKey(add(location, offset));
   switch (snapshot.typeId) {
+    case "minecraft:shelf_mushroom": {
+      const host = shelfMushroomHost(snapshot, location);
+      if (!host) return { supported: false, supportKeys: [] };
+      const supportKey = locationKey(host);
+      return { supported: read(supportKey)?.kind === "log", supportKeys: [supportKey] };
+    }
     case "minecraft:bee_nest":
       return { supported: true, supportKeys: [] };
     case "minecraft:cocoa": {

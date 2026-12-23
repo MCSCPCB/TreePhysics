@@ -19,7 +19,7 @@ import {
   normalizeVisualEntityTags
 } from "@src/physics/contraption/Normalization";
 import {
-  computeContraptionInertia,
+  type CellInertia,
   computeContraptionMassProperties,
   createDefaultContraptionBuoyancyPoints
 } from "@src/physics/contraption/Mass";
@@ -62,6 +62,9 @@ import {
   type ContraptionRenderer,
   type BlockAssignment
 } from "@src/render/contraption/shared/Renderer";
+import { PoseHistory, toLocal, toWorld } from "@src/render/contraption/shared/PoseHistory";
+import { FragmentRenderer } from "@src/render/contraption/fragment/FragmentRenderer";
+import { RIDER_ATTACHMENT_TIMEOUT_TICKS } from "@src/render/contraption/shared/VisualEntityUtils";
 import { selectContraptionVisualAnchor } from "@src/render/contraption/shared/VisualAnchor";
 import {
   CannonKernelRuntime,
@@ -134,6 +137,7 @@ export { resolveBlockCollisionShape } from "@src/physics/collision/BlockShapeRes
 export { handleBlockColliderLoad, handleContraptionMountLoad };
 
 const GET_SIMULATION_OPTIONS = Symbol("getSimulationOptions");
+const GET_SPLIT_RENDERER = Symbol("getSplitRenderer");
 const GET_COLLISION_SHELL = Symbol("getCollisionShell");
 const GET_PLAYER_COLLISION_ENABLED = Symbol("getPlayerCollisionEnabled");
 const GET_PLAYER_CARRYING_ENABLED = Symbol("getPlayerCarryingEnabled");
@@ -173,6 +177,8 @@ const PLAYER_TERMINAL_DOWNWARD_SPEED =
   / (1 - PLAYER_VERTICAL_DRAG_PER_TICK);
 const SAFE_FALL_DISTANCE = 3;
 const LANDING_APPROACH_RETENTION_TICKS = 2;
+// With 0.75 restitution, whole-tick landings can sustain a rebound near 0.202 blocks/tick.
+const MIN_SHELF_MUSHROOM_REBOUND_SPEED = 0.21;
 const MAX_LANDING_PARTICLES = 96;
 const LANDING_PARTICLE_SURFACE_OFFSET_Y = 0.02;
 const LANDING_PARTICLE_UPWARD_DIRECTION = 0.8;
@@ -330,6 +336,7 @@ export class PhysicsBody {
   getMass(): number { return this.#kernelBody.getMass(); }
   getShapeCount(): number { return this.#kernelBody.getShapeCount(); }
   getRotation(): Vector3 { return this.#kernelBody.getRotation(); }
+  getRenderQuaternion() { return this.#kernelBody.getRenderQuaternion(); }
   getVisualRotation(reference?: Vector3): Vector3 {
     return this.#kernelBody.getVisualRotation(reference);
   }
@@ -415,11 +422,16 @@ export class PhysicsContraption {
   readonly #logicalColliderIndex: ContraptionColliderIndex;
   readonly #collisionProxy: ContraptionCollider;
   readonly #visuals: ContraptionRenderer;
+  readonly #poses: PoseHistory;
+  #retiring = false;
+  #waitingForSplit = false;
+  #failedSplitPublication = false;
   readonly #openCubeBlockKeys = new Set<string>();
   readonly #runtimeRepresentation?: PhysicsContraptionRuntimeRepresentationFactory;
   readonly #runtimeRepresentationState?: PhysicsContraptionRuntimeRepresentationState;
   #flowingFluidDryTicks = FLOWING_FLUID_COLLISION_RECOVERY_TICKS;
   #contentRevision = 0;
+  readonly #inertia: CellInertia;
   #massMoment: Vector3;
   #totalMass: number;
 
@@ -427,8 +439,10 @@ export class PhysicsContraption {
     body: PhysicsBody,
     blocks: readonly PhysicsContraptionBlock[],
     visuals: ContraptionRenderer,
+    poses: PoseHistory,
     logicalColliderIndex: ContraptionColliderIndex,
     collisionProxy: ContraptionCollider,
+    inertia: CellInertia,
     massMoment: Vector3,
     totalMass: number,
     runtimeRepresentation?: PhysicsContraptionRuntimeRepresentationFactory,
@@ -441,8 +455,10 @@ export class PhysicsContraption {
     this.#logicalColliderIndex = logicalColliderIndex;
     this.#collisionProxy = collisionProxy;
     this.#visuals = visuals;
+    this.#poses = poses;
     this.#runtimeRepresentation = runtimeRepresentation;
     this.#runtimeRepresentationState = runtimeRepresentationState;
+    this.#inertia = inertia;
     this.#totalMass = totalMass;
     this.#massMoment = { ...massMoment };
     for (let index = 0; index < blocks.length; index++) {
@@ -453,6 +469,7 @@ export class PhysicsContraption {
         block.localLocation.y,
         block.localLocation.z
       );
+      this.#poses.includeCell(block.localLocation);
       this.#blocksByKey.set(key, block);
       this.#blocksByPackedKey.set(packed, block);
       this.#blockOrderByPackedKey.set(packed, index);
@@ -460,7 +477,7 @@ export class PhysicsContraption {
     this.syncVisuals(true);
     if (this.#visuals.initialPoseDeferred) {
       system.run(() => {
-        if (!this.isValid) return;
+        if (!this.isValid || this.#waitingForSplit) return;
         // Publish readiness only after a full server tick has carried the real
         // transform to the client, so its first visible pose needs no interpolation.
         this.syncVisuals(true);
@@ -482,6 +499,22 @@ export class PhysicsContraption {
   get visualEntityIds(): readonly string[] {
     return this.#visuals.entityIds;
   }
+  get savedVisualEntityIds(): readonly string[] {
+    const ids = this.#visuals.entityIds;
+    return this.#visuals instanceof FragmentRenderer ? [...ids, ...this.#visuals.reservedEntityIds] : ids;
+  }
+
+  [GET_SPLIT_RENDERER](): ContraptionRenderer { return this.#visuals; }
+
+  commitSplitVisuals(source: PhysicsContraption): boolean {
+    if (!(this.#visuals instanceof FragmentRenderer) || !(source.#visuals instanceof FragmentRenderer)
+      || !this.#visuals.commitSplit(source.#visuals)) return false;
+    // The durable replacement already succeeded. An unavailable carrier
+    // must not interrupt storage transfer. Handoff retries the full pose.
+    try { this.syncVisuals(true); }
+    catch { /* Retry when the native mounts are confirmed. */ }
+    return true;
+  }
   get visualEntityLocations(): readonly Vector3[] {
     return this.#visuals.entityLocations;
   }
@@ -498,9 +531,12 @@ export class PhysicsContraption {
     return this.#visuals.visualAnchorLocal;
   }
   attachOutlineEntity(entity: Entity): boolean {
-    return this.#visuals.attachAuxiliaryRider(entity);
+    if (!this.#visuals.attachAuxiliaryRider(entity)) return false;
+    entity.addTag(this.#poses.tag);
+    return true;
   }
   detachOutlineEntity(entity: Entity): void {
+    if (entity.isValid) entity.removeTag(this.#poses.tag);
     this.#visuals.detachAuxiliaryRider(entity);
   }
   attachPersistentEntity(entity: Entity): boolean {
@@ -535,6 +571,46 @@ export class PhysicsContraption {
     this.#contentRevision++;
     return true;
   }
+  /** Update one existing slot, preserving its identity, mass and attachment to the body. */
+  setBlockVariant(variant: PhysicsContraptionBlock): boolean {
+    const next = normalizeContraptionBlocks([variant])[0]!;
+    const key = contraptionBlockKey(next.localLocation);
+    const current = this.#blocksByKey.get(key);
+    const visual = next.visual;
+    if (!current?.visual || !visual || current.visual.family !== visual.family) return false;
+    if (visual.renderer === "log_fragment") {
+      if (current.visual.renderer !== "log_fragment" || current.visual.allBark !== visual.allBark
+        || !Number.isInteger(visual.state) || visual.state < 2 || visual.state > 7) return false;
+      const itemTypeId = next.itemTypeId ?? next.typeId;
+      if (!this.#visuals.setLogBlockVisualState(key, visual.state, itemTypeId)) return false;
+      current.typeId = next.typeId;
+      current.itemTypeId = itemTypeId;
+      current.visual.state = visual.state;
+      this.#contentRevision++;
+      return true;
+    }
+    if (visual.renderer !== "attachment_fragment" || current.typeId !== next.typeId) return false;
+    const resize = Array.isArray(next.collisionShape);
+    if (resize ? !Array.isArray(current.collisionShape) : next.collisionShape !== current.collisionShape) return false;
+    if (!this.setAttachmentBlockVisualState(next.localLocation, visual.state)) return false;
+    if (resize) {
+      // Cocoa and shelf caps are unmerged partials. Both indexes replace their
+      // children by cell key; never remove the body's last collider mid-edit.
+      current.collisionShape = next.collisionShape;
+      const changed = [current];
+      this.#logicalColliderIndex.addBlocks(changed);
+      const logical = this.#logicalColliderIndex.collider;
+      const runtime = this.#runtimeRepresentationState?.addBlocks?.(changed)
+        ?? this.#runtimeRepresentation?.(this.#blocks);
+      this.body.setEnvironmentCollider(logical);
+      this.#collisionProxy.setCollider(logical);
+      this.body.setColliderIncrementally(runtime?.collider ?? logical);
+      // Cannon recomputes box inertia on a collider write. Growth changes
+      // contact geometry, not the tree's cell masses or inertia tensor.
+      this.body.setInertiaTensor(this.#inertia.centered(this.#totalMass, this.body.getCenterOfMass()));
+    }
+    return true;
+  }
   getBlockAtLocalLocation(location: Vector3): PhysicsContraptionBlock | undefined {
     if (!Number.isInteger(location.x) || !Number.isInteger(location.y) || !Number.isInteger(location.z)) {
       return undefined;
@@ -550,7 +626,7 @@ export class PhysicsContraption {
     return this.#visuals.hasIntactEntities();
   }
   hasKnownVisualIntegrityFailure(): boolean {
-    return this.#visuals.hasKnownIntegrityFailure();
+    return this.#failedSplitPublication || this.#visuals.hasKnownIntegrityFailure();
   }
   hasKnownCollisionIntegrityFailure(): boolean {
     return this.#collisionProxy.hasKnownIntegrityFailure;
@@ -655,12 +731,14 @@ export class PhysicsContraption {
       y: direction.y / directionLength,
       z: direction.z / directionLength
     };
-    const localOrigin = this.body.worldPointToLocal(origin);
-    const localEnd = this.body.worldPointToLocal({
+    const display = options?.displayPose ? this.#poses.display : undefined;
+    const localOrigin = display ? toLocal(display, origin) : this.body.worldPointToLocal(origin);
+    const end = {
       x: origin.x + unitDirection.x,
       y: origin.y + unitDirection.y,
       z: origin.z + unitDirection.z
-    });
+    };
+    const localEnd = display ? toLocal(display, end) : this.body.worldPointToLocal(end);
     const localDirection = {
       x: localEnd.x - localOrigin.x,
       y: localEnd.y - localOrigin.y,
@@ -678,19 +756,16 @@ export class PhysicsContraption {
       localOrigin,
       localDirection,
       maximumDistance,
-      { skipContainingCell: options?.skipContainingBlock }
+      { skipContainingCell: options?.skipContainingBlock, selection: options?.displayPose }
     );
     if (!closest) return undefined;
-    const location = {
-      x: origin.x + unitDirection.x * closest.distance,
-      y: origin.y + unitDirection.y * closest.distance,
-      z: origin.z + unitDirection.z * closest.distance
-    };
     const localLocation = {
       x: localOrigin.x + localDirection.x * closest.distance,
       y: localOrigin.y + localDirection.y * closest.distance,
       z: localOrigin.z + localDirection.z * closest.distance
     };
+    const location = this.body.localPointToWorld(localLocation);
+    if (display && Math.hypot(location.x-origin.x, location.y-origin.y, location.z-origin.z) > maximumDistance + 1) return undefined;
     const localZero = this.body.localPointToWorld({ x: 0, y: 0, z: 0 });
     const rotatedNormal = this.body.localPointToWorld(closest.localNormal);
     const normal = normalizeVector({
@@ -701,6 +776,11 @@ export class PhysicsContraption {
     return {
       block: closest.block,
       distance: closest.distance,
+      displayLocation: display ? {
+        x: origin.x + unitDirection.x * closest.distance,
+        y: origin.y + unitDirection.y * closest.distance,
+        z: origin.z + unitDirection.z * closest.distance
+      } : undefined,
       face: closest.face,
       localLocation,
       localNormal: closest.localNormal,
@@ -738,7 +818,7 @@ export class PhysicsContraption {
     }
     this.#contentRevision++;
     this.#visuals.removeBlocks(removedKeys);
-    this.#visuals.rebaseVisualAnchor(this.#blocks);
+    const rebased = this.#visuals.rebaseVisualAnchor(this.#blocks, this.#poses.display !== undefined);
     for (const key of this.#openCubeBlockKeys) {
       if (!this.#visuals.setCubeBlockOpenState(key, true)) {
         throw new Error(`Could not restore open cube state at ${key} after visual rebasing.`);
@@ -756,6 +836,7 @@ export class PhysicsContraption {
       removed,
       removed.some(block => block.runtimeCollidable !== false)
     );
+    if (rebased) this.syncVisuals(true);
     return removed;
   }
 
@@ -784,7 +865,9 @@ export class PhysicsContraption {
       this.#blockOrderByPackedKey.set(packed, this.#blocks.length);
       this.#blocksByPackedKey.set(packed, block);
       this.#blocks.push(block);
+      this.#poses.includeCell(block.localLocation);
       const mass = block.mass ?? DEFAULT_OTHER_BLOCK_MASS;
+      this.#inertia.add(block.localLocation, mass);
       this.#totalMass += mass;
       this.#massMoment.x += block.localLocation.x * mass;
       this.#massMoment.y += block.localLocation.y * mass;
@@ -843,7 +926,7 @@ export class PhysicsContraption {
     this.body.setMass(this.#totalMass);
     this.body.setCenterOfMass(centerUpdate.nextCenterOfMass);
     if (centerUpdate.nextCenterVelocity) this.body.setVelocity(centerUpdate.nextCenterVelocity);
-    this.body.setInertia(computeContraptionInertia(logicalCollider, this.#totalMass));
+    this.body.setInertiaTensor(this.#inertia.centered(this.#totalMass, centerUpdate.nextCenterOfMass));
     this.body.setBuoyancyPoints(
       representation?.buoyancyPoints ?? createDefaultContraptionBuoyancyPoints(this.#blocks)
     );
@@ -857,6 +940,7 @@ export class PhysicsContraption {
     const logicalCollider = this.#logicalColliderIndex.collider;
     for (const block of removed) {
       const mass = block.mass ?? DEFAULT_OTHER_BLOCK_MASS;
+      this.#inertia.add(block.localLocation, -mass);
       this.#totalMass -= mass;
       this.#massMoment.x -= block.localLocation.x * mass;
       this.#massMoment.y -= block.localLocation.y * mass;
@@ -876,7 +960,7 @@ export class PhysicsContraption {
 
   remove(): void {
     this.#collisionProxy.dispose();
-    this.#visuals.remove();
+    if (!this.#retiring) this.#visuals.remove();
     this.#blocksByKey.clear();
     this.#blocksByPackedKey.clear();
     this.#blockOrderByPackedKey.clear();
@@ -885,7 +969,59 @@ export class PhysicsContraption {
     if (this.body.isValid) this.body.remove();
   }
 
+  get raycastBounds(): PhysicsBodyAabb | undefined { return this.#poses.bounds; }
+  get isDisplaySettling(): boolean { return this.#poses.isSettling; }
+
+  displayPoint(local: Vector3): Vector3 {
+    const display = this.#poses.display;
+    return display ? toWorld(display, local) : this.body.localPointToWorld(local);
+  }
+
+  inheritPoses(source: PhysicsContraption): void {
+    this.#poses.inherit(source.#poses);
+    this.syncVisuals(true);
+  }
+
+  retireAfterSplit(children: readonly PhysicsContraption[]): void {
+    // Retire physics immediately. Publish all new renderers together once
+    // native visual mounts confirm, independently of persistent inventories.
+    const deadline = system.currentTick + RIDER_ATTACHMENT_TIMEOUT_TICKS;
+    for (const child of children) child.#waitingForSplit = true;
+    this.#retiring = true;
+    this.remove();
+    const handoff = (): void => {
+      if (system.currentTick < deadline
+        && children.some(child => child.isValid && child.#visuals.hasPendingVisualRiders)) {
+        system.run(handoff);
+        return;
+      }
+      try {
+        for (const child of children) {
+          child.#waitingForSplit = false;
+          if (!child.isValid) continue;
+          try {
+            child.syncVisuals(true);
+            child.#visuals.releaseInitialPose();
+          } catch {
+            // Let the lifecycle settle this child without hiding its siblings.
+            child.#failedSplitPublication = true;
+          }
+        }
+      } finally {
+        this.#visuals.remove();
+      }
+    };
+    system.run(handoff);
+  }
+
   syncVisuals(force = false): number {
+    const tick = system.currentTick;
+    if (force || this.#poses.needsSample(tick, this.body.isSleeping)) {
+      this.#poses.sample(tick, this.body.location, this.body.getRenderQuaternion());
+      this.#poses.publish(this.body.dimension.dimension, this.#visuals.visualAnchorLocal, tick, force);
+    }
+    // Command success does not acknowledge receipt on each rider. Keep its
+    // native rotation in step with the carrier, even during a pose broadcast.
     return this.#visuals.sync(force);
   }
 
@@ -1040,10 +1176,13 @@ export class PhysicsDimension {
     return body;
   }
 
-  createContraption(options: PhysicsContraptionOptions): PhysicsContraption {
+  #nextPoseId = 1;
+
+  createContraption(options: PhysicsContraptionOptions, splitSource?: PhysicsContraption): PhysicsContraption {
     const blocks = normalizeContraptionBlocks(options.blocks);
     const foliageTint = normalizeContraptionFoliageTint(options.foliageTint);
-    const visualEntityTags = normalizeVisualEntityTags(options.visualEntityTags);
+    const poses = new PoseHistory(this.#nextPoseId++);
+    const visualEntityTags = [...normalizeVisualEntityTags(options.visualEntityTags), poses.tag];
     const logicalColliderIndex = new ContraptionColliderIndex(blocks);
     const logicalCollider = logicalColliderIndex.collider;
     const runtimeRepresentationState = options.runtimeRepresentation
@@ -1074,7 +1213,7 @@ export class PhysicsDimension {
       y: massProperties.moment.y / mass,
       z: massProperties.moment.z / mass
     });
-    body.setInertia(computeContraptionInertia(logicalCollider, mass));
+    body.setInertiaTensor(massProperties.inertia.centered(mass, body.getCenterOfMass()));
     const visualAnchor = selectContraptionVisualAnchor(blocks);
 
     let contraption: PhysicsContraption | undefined;
@@ -1101,7 +1240,9 @@ export class PhysicsDimension {
         visualAnchor,
         entityId => {
           if (contraption) this.#contraptionByVisualEntityId.set(entityId, contraption);
-        }
+        },
+        visualEntityTags,
+        splitSource?.[GET_SPLIT_RENDERER]()
       );
       if (!visuals) {
         // A mixed renderer keeps unsupported blocks on hand-item entities and
@@ -1200,8 +1341,10 @@ export class PhysicsDimension {
         body,
         blocks,
         visuals,
+        poses,
         logicalColliderIndex,
         collisionProxy,
+        massProperties.inertia,
         massProperties.moment,
         mass,
         options.runtimeRepresentation,
@@ -1376,7 +1519,8 @@ export class PhysicsDimension {
     this.#footstepContacts.clear();
     for (const contraption of this.#assemblies.values()) {
       const wasSpatiallyActive = this.#spatiallyActiveContraptionIds.has(contraption.id);
-      const isSpatiallyActive = contraption.body.isActive;
+      contraption.syncVisuals();
+      const isSpatiallyActive = contraption.body.isActive || contraption.isDisplaySettling;
       if (isSpatiallyActive) this.#spatiallyActiveContraptionIds.add(contraption.id);
       else this.#spatiallyActiveContraptionIds.delete(contraption.id);
       if (isSpatiallyActive || wasSpatiallyActive) {
@@ -1396,7 +1540,6 @@ export class PhysicsDimension {
           ? this.#recordSurfaceContact
           : undefined
       );
-      contraption.syncVisuals();
     }
     this.#mountObb.tick(
       playerMountEnabled && this.#assemblies.size > 0,
@@ -1514,6 +1657,21 @@ export class PhysicsDimension {
 
   /** Plays the vanilla land event, or fall plus particles for hard landings. */
   #emitLandingEffects(contact: FootstepContact, downwardSpeed: number): void {
+    if (contact.blockTypeId === "minecraft:shelf_mushroom" && contact.entity.typeId === "minecraft:player") {
+      // A bound rider lands at the seat's simulated speed. Initial attachment
+      // and native Solid contacts use the last airborne player sample.
+      const impactSpeed = contact.landingDownwardSpeed ?? downwardSpeed;
+      const speed = impactSpeed * (this.getBlockProperties(contact.blockTypeId).restitution ?? 0);
+      if (speed > MIN_SHELF_MUSHROOM_REBOUND_SPEED) {
+        if (contact.mountContact) {
+          this.#mountObb.bounceRider(contact.entity.id, speed);
+        } else {
+          // Native support already cancels descent even when the reported Y is still negative.
+          const impulse = speed - Math.max(0, contact.entity.getVelocity().y);
+          if (impulse > 0) contact.entity.applyImpulse({ x: 0, y: impulse, z: 0 });
+        }
+      }
+    }
     const fallDistance = estimatePlayerFallDistance(downwardSpeed);
     if (fallDistance > SAFE_FALL_DISTANCE) {
       this.#emitSurfaceSound(contact, resolveVanillaBlockFallSound(contact.blockTypeId));
@@ -2076,6 +2234,7 @@ function spawnTaggedVisualEntity(
   const entity = dimension.spawnEntity(typeId, location);
   try {
     for (const tag of tags) {
+      if (tag.startsWith("tp_pose_") && typeId.endsWith("_carrier")) continue;
       if (!entity.addTag(tag)) {
         throw new Error(`Could not assign visual entity tag ${tag}.`);
       }

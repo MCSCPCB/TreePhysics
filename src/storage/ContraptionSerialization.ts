@@ -101,6 +101,8 @@ export interface SerializedContraption {
   probeCursor: number;
   rotation: Vector3;
   sourceCommitted: boolean;
+  // Legacy saves and edit journals only. Validate on read and omit on the next write.
+  readonly tiltGravityTicks?: number;
   sleepTicks: number;
   sleepTicksPerLog: number;
   sleeping: boolean;
@@ -171,6 +173,8 @@ export function cloneChestStorageBinding(
 ): ContraptionChestStorageBinding {
   return {
     localLocation: { ...binding.localLocation },
+    previousOwnerId: binding.previousOwnerId,
+    earlierOwnerIds: binding.earlierOwnerIds?.slice(),
     storageId: binding.storageId
   };
 }
@@ -178,7 +182,11 @@ export function cloneChestStorageBinding(
 export function isChestStorageBinding(value: unknown): value is ContraptionChestStorageBinding {
   if (!value || typeof value !== "object") return false;
   const binding = value as Partial<ContraptionChestStorageBinding>;
-  return hasOnlyKeys(binding, ["localLocation", "storageId"])
+  return hasOnlyKeys(binding, ["localLocation", "storageId", "previousOwnerId", "earlierOwnerIds"])
+    && (binding.previousOwnerId === undefined || (typeof binding.previousOwnerId === "string" && binding.previousOwnerId.length > 0))
+    && (binding.earlierOwnerIds === undefined || (binding.previousOwnerId !== undefined
+      && Array.isArray(binding.earlierOwnerIds)
+      && binding.earlierOwnerIds.every(id => typeof id === "string" && id.length > 0)))
     && isVector(binding.localLocation)
     && Number.isInteger(binding.localLocation.x)
     && Number.isInteger(binding.localLocation.y)
@@ -206,6 +214,7 @@ export function splitSerializedContraption(tree: SerializedContraption): {
     sleepTicksPerLog,
     sleepTimeoutTicks,
     snapshots,
+    tiltGravityTicks: _legacyTiltGravityTicks,
     ...state
   } = tree;
   return {
@@ -252,6 +261,8 @@ export function isSerializedContraption(value: unknown): value is SerializedCont
     && Array.isArray(tree.snapshots)
     && Array.isArray(tree.leaves)
     && Array.isArray(tree.visualEntityIds)
+    && (tree.tiltGravityTicks === undefined || (Number.isInteger(tree.tiltGravityTicks)
+      && tree.tiltGravityTicks >= 0 && tree.tiltGravityTicks <= 400))
     && typeof tree.sleepTicks === "number"
     && Number.isInteger(tree.sleepTicksPerLog)
     && tree.sleepTicksPerLog! > 0
@@ -367,6 +378,8 @@ function isSerializedSnapshotEntry(value: unknown): value is SerializedSnapshotE
   const snapshot = entry.snapshot as Partial<CapturedTreeBlock>;
   return isVector(snapshot.location)
     && typeof snapshot.typeId === "string"
+    && (snapshot.nestStructure === undefined || (snapshot.typeId === "minecraft:bee_nest"
+      && typeof snapshot.nestStructure === "string" && /^treephysics:nest_[a-z0-9_]+$/.test(snapshot.nestStructure)))
     && (snapshot.kind === "attachment"
       || snapshot.kind === "block"
       || snapshot.kind === "leaf"
@@ -587,6 +600,7 @@ function pruneSerializedLogBreakage(
 export function cloneSnapshot(snapshot: CapturedTreeBlock): CapturedTreeBlock {
   return {
     kind: snapshot.kind,
+    nestStructure: snapshot.nestStructure,
     location: { ...snapshot.location },
     mapColor: snapshot.mapColor ? { ...snapshot.mapColor } : undefined,
     states: { ...snapshot.states },

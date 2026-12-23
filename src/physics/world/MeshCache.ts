@@ -66,6 +66,38 @@ export interface WorldMeshChunkRequest {
 }
 
 export const EMPTY_WORLD_MESH_CHUNKS: ReadonlyMap<string, WorldMeshChunkRequest> = new Map();
+const EMPTY_FLUID_SURFACES: ReadonlyMap<string, FluidSurface> = new Map();
+
+export interface ChangedWorldMeshCell extends Vector3 {
+  readonly height: number;
+}
+
+/** Only called on a changed chunk shared with a sleeper. The sorted signature
+ * already contains each voxel's material, shape or fluid level. A sensor alone
+ * cannot support or displace a body, but a solid becoming a sensor matters. */
+export function changedWorldMeshCells(previous: string, chunk: CachedWorldMeshChunk): ChangedWorldMeshCell[] {
+  const changes = new Set(previous ? previous.split(";") : []);
+  if (chunk.signature) {
+    for (const entry of chunk.signature.split(";")) {
+      if (!changes.delete(entry)) changes.add(entry);
+    }
+  }
+  const cells: ChangedWorldMeshCell[] = [];
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  for (const entry of changes) {
+    const separator = entry.indexOf(":");
+    if (entry[separator + 1] === "n") continue;
+    const index = Number(entry.slice(0, separator));
+    cells.push({
+      x: chunk.bounds.minX + index % size,
+      y: chunk.bounds.minY + Math.floor(index / (size * size)),
+      z: chunk.bounds.minZ + Math.floor(index / size) % size,
+      // Partial shapes can extend above the cell (fences and walls).
+      height: entry[separator + 1] === "s" && !entry.endsWith(":f") ? 2 : 1
+    });
+  }
+  return cells;
+}
 
 export function worldSensorBinCoordinate(coordinate: number, chunkOrigin: number): number {
   return Math.max(0, Math.min(
@@ -125,19 +157,23 @@ export function scanWorldMeshChunk(
     minZ: originZ
   };
   const coverage: WorldScanCoverage = { bounds, sizeZ: WORLD_MESH_CACHE_CHUNK_SIZE };
+  // The cache owns the whole chunk until invalidation. Partial results are
+  // useful for a temporary high-quality scan but cannot establish an empty chunk.
+  const batchLocations = getBatchWorldScanLocations(dimension, bounds, coverage, false);
+  if (batchLocations?.length === 0) {
+    return {
+      bounds, dimension, fluidSurfaces: EMPTY_FLUID_SURFACES,
+      groups: [], indexedSensorBoxBins: [], indexedSensorBoxes: [], indexedSensorBoxVisitMarks: [],
+      lastAuditedTick: currentTick, lastUsedTick: currentTick, scannedTick: currentTick, signature: ""
+    };
+  }
   const fluidSurfaces = new Map<string, FluidSurface>();
   const groupBoxes = new Map<string, {
     boxes: GreedyBox[];
     collisionResponse: boolean;
     materialId: string;
   }>();
-  const indexedSensorMesher = new GreedyBoxMesher(
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    "world_block",
-    false
-  );
+  let indexedSensorMesher: GreedyBoxMesher | undefined;
   const meshers = new Map<string, GreedyBoxMesher>();
   const signatureEntries: string[] = [];
   const scan = (location: Vector3): boolean => {
@@ -168,6 +204,13 @@ export function scanWorldMeshChunk(
       + collisionShapeSignature(shape)
     );
     if (sensor && shape === "full") {
+      indexedSensorMesher ??= new GreedyBoxMesher(
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        "world_block",
+        false
+      );
       indexedSensorMesher.setVoxel(
         location.x - originX,
         location.y - originY,
@@ -209,7 +252,6 @@ export function scanWorldMeshChunk(
     }
     return true;
   };
-  const batchLocations = getBatchWorldScanLocations(dimension, bounds, coverage);
   if (batchLocations !== undefined) {
     for (const location of batchLocations) {
       if (!scan(location)) return undefined;
@@ -245,9 +287,9 @@ export function scanWorldMeshChunk(
       sortGreedyBoxes(group.boxes);
       return group;
     });
-  const indexedSensorBoxes = indexedSensorMesher.meshBoxes(originX, originY, originZ);
+  const indexedSensorBoxes = indexedSensorMesher?.meshBoxes(originX, originY, originZ) ?? [];
   sortGreedyBoxes(indexedSensorBoxes);
-  const indexedSensorBoxBins = createIndexedWorldSensorBoxBins(
+  const indexedSensorBoxBins = indexedSensorBoxes.length === 0 ? [] : createIndexedWorldSensorBoxBins(
     indexedSensorBoxes,
     originX,
     originY,
@@ -269,9 +311,48 @@ export function scanWorldMeshChunk(
   };
 }
 
+/**
+ * Use the union of swept shape bounds for large compounds. A bit represents
+ * one entire cache chunk in the same x-z-y order as the request queue.
+ * Small regions take the cheap rectangular path. Cap scratch space even on
+ * unusually large user-supplied colliders.
+ */
+export function worldMeshChunkMask(
+  bounds: IntegerBounds,
+  members: readonly IntegerBounds[]
+): Uint32Array | undefined {
+  if (members.length <= 1) return undefined;
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  const x0 = Math.floor(bounds.minX / size);
+  const y0 = Math.floor(bounds.minY / size);
+  const z0 = Math.floor(bounds.minZ / size);
+  const nx = Math.floor(bounds.maxX / size) - x0 + 1;
+  const nz = Math.floor(bounds.maxZ / size) - z0 + 1;
+  const ny = Math.floor(bounds.maxY / size) - y0 + 1;
+  const volume = nx * ny * nz;
+  if (volume <= 8 || volume > 4096) return undefined;
+  const mask = new Uint32Array(Math.ceil(volume / 32));
+  for (const member of members) {
+    const minX = Math.floor(member.minX / size) - x0;
+    const minZ = Math.floor(member.minZ / size) - z0;
+    const minY = Math.floor(member.minY / size) - y0;
+    const maxX = Math.floor(member.maxX / size) - x0;
+    const maxZ = Math.floor(member.maxZ / size) - z0;
+    const maxY = Math.floor(member.maxY / size) - y0;
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        const row = (y * nz + z) * nx;
+        for (let i = row + minX; i <= row + maxX; i++) mask[i >>> 5] |= 1 << (i & 31);
+      }
+    }
+  }
+  return mask;
+}
+
 export function getWorldMeshChunkRequests(
   dimension: Dimension,
-  bounds: IntegerBounds
+  bounds: IntegerBounds,
+  mask?: Uint32Array
 ): WorldMeshChunkRequest[] {
   const requests: WorldMeshChunkRequest[] = [];
   const minX = worldMeshChunkOrigin(bounds.minX);
@@ -280,9 +361,11 @@ export function getWorldMeshChunkRequests(
   const maxY = worldMeshChunkOrigin(bounds.maxY);
   const minZ = worldMeshChunkOrigin(bounds.minZ);
   const maxZ = worldMeshChunkOrigin(bounds.maxZ);
+  let index = 0;
   for (let y = minY; y <= maxY; y += WORLD_MESH_CACHE_CHUNK_SIZE) {
     for (let z = minZ; z <= maxZ; z += WORLD_MESH_CACHE_CHUNK_SIZE) {
-      for (let x = minX; x <= maxX; x += WORLD_MESH_CACHE_CHUNK_SIZE) {
+      for (let x = minX; x <= maxX; x += WORLD_MESH_CACHE_CHUNK_SIZE, index++) {
+        if (mask && !(mask[index >>> 5]! & (1 << (index & 31)))) continue;
         requests.push({ dimension, originX: x, originY: y, originZ: z });
       }
     }
@@ -290,8 +373,8 @@ export function getWorldMeshChunkRequests(
   return requests;
 }
 
-export function worldMeshChunkRegionSignature(bounds: IntegerBounds): string {
-  return [
+export function worldMeshChunkRegionSignature(bounds: IntegerBounds, mask?: Uint32Array): string {
+  const region = [
     worldMeshChunkOrigin(bounds.minX),
     worldMeshChunkOrigin(bounds.minY),
     worldMeshChunkOrigin(bounds.minZ),
@@ -299,6 +382,8 @@ export function worldMeshChunkRegionSignature(bounds: IntegerBounds): string {
     worldMeshChunkOrigin(bounds.maxY),
     worldMeshChunkOrigin(bounds.maxZ)
   ].join(",");
+  // A branch can swing into an unoccupied chunk without changing the AABB.
+  return mask ? `${region}|${mask.join(",")}` : region;
 }
 
 export function getMissingWorldMeshScanClusters(

@@ -15,7 +15,11 @@
             "Texture.leaf_mangrove",
             "Texture.leaf_pale_oak",
             "Texture.leaf_azalea",
-            "Texture.leaf_flowering_azalea"
+            "Texture.leaf_flowering_azalea",
+            "Texture.leaf_poplar",
+            "Texture.leaf_red_poplar",
+            "Texture.leaf_orange_poplar",
+            "Texture.leaf_yellow_poplar"
           ]
         }
       },

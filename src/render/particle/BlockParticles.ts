@@ -196,6 +196,7 @@ function getTreeParticleEffectSuffix(snapshot: CapturedTreeBlock): string | unde
   switch (TREE_ATTACHMENT_FRAGMENT_FAMILIES[visual.family]) {
     case "bee_nest": return "bee_nest_side";
     case "cocoa": return `cocoa_stage_${Math.floor(visual.state / 4)}`;
+    case "shelf_mushroom": return "shelf_mushroom";
     case "hanging_roots": return "hanging_roots";
     case "mangrove_propagule": return "mangrove_propagule";
     case "pale_hanging_moss": return `pale_hanging_moss_${visual.state === 1 ? "tip" : "middle"}`;

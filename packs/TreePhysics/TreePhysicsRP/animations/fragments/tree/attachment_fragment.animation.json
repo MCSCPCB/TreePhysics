@@ -27,6 +27,7 @@
           ]
         },
         "yaw": {
+          "position": ["v.tp_on ? ((v.tp_bx-v.tp_car_x)+v.tp_x+(v.tp_car_x-v.tp_from_x)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_by-v.tp_car_y)+v.tp_y+(v.tp_car_y-v.tp_from_y)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_bz-v.tp_car_z)+v.tp_z+(v.tp_car_z-v.tp_from_z)*v.tp_lag)*-16 : 0"],
           "rotation": [
             0,
             "-v.yaw",
@@ -48,7 +49,7 @@
           ],
           "rotation": [
             0,
-            "(v.af0) == 0 ? (math.mod(v.as0, 4) - 2) * 90 : ((v.af0) == 1 ? math.mod(v.as0, 4) * 90 : 0)",
+            "((v.af0) == 0 || (v.af0) == 9) ? (math.mod(v.as0, 4) - 2) * 90 : ((v.af0) == 1 ? math.mod(v.as0, 4) * 90 : 0)",
             0
           ]
         },
@@ -60,7 +61,7 @@
           ],
           "rotation": [
             0,
-            "(v.af1) == 0 ? (math.mod(v.as1, 4) - 2) * 90 : ((v.af1) == 1 ? math.mod(v.as1, 4) * 90 : 0)",
+            "((v.af1) == 0 || (v.af1) == 9) ? (math.mod(v.as1, 4) - 2) * 90 : ((v.af1) == 1 ? math.mod(v.as1, 4) * 90 : 0)",
             0
           ]
         },
@@ -72,7 +73,7 @@
           ],
           "rotation": [
             0,
-            "(v.af2) == 0 ? (math.mod(v.as2, 4) - 2) * 90 : ((v.af2) == 1 ? math.mod(v.as2, 4) * 90 : 0)",
+            "((v.af2) == 0 || (v.af2) == 9) ? (math.mod(v.as2, 4) - 2) * 90 : ((v.af2) == 1 ? math.mod(v.as2, 4) * 90 : 0)",
             0
           ]
         },
@@ -84,7 +85,7 @@
           ],
           "rotation": [
             0,
-            "(v.af3) == 0 ? (math.mod(v.as3, 4) - 2) * 90 : ((v.af3) == 1 ? math.mod(v.as3, 4) * 90 : 0)",
+            "((v.af3) == 0 || (v.af3) == 9) ? (math.mod(v.as3, 4) - 2) * 90 : ((v.af3) == 1 ? math.mod(v.as3, 4) * 90 : 0)",
             0
           ]
         },
@@ -96,7 +97,7 @@
           ],
           "rotation": [
             0,
-            "(v.af4) == 0 ? (math.mod(v.as4, 4) - 2) * 90 : ((v.af4) == 1 ? math.mod(v.as4, 4) * 90 : 0)",
+            "((v.af4) == 0 || (v.af4) == 9) ? (math.mod(v.as4, 4) - 2) * 90 : ((v.af4) == 1 ? math.mod(v.as4, 4) * 90 : 0)",
             0
           ]
         },
@@ -108,7 +109,7 @@
           ],
           "rotation": [
             0,
-            "(v.af5) == 0 ? (math.mod(v.as5, 4) - 2) * 90 : ((v.af5) == 1 ? math.mod(v.as5, 4) * 90 : 0)",
+            "((v.af5) == 0 || (v.af5) == 9) ? (math.mod(v.as5, 4) - 2) * 90 : ((v.af5) == 1 ? math.mod(v.as5, 4) * 90 : 0)",
             0
           ]
         },
@@ -120,7 +121,7 @@
           ],
           "rotation": [
             0,
-            "(v.af6) == 0 ? (math.mod(v.as6, 4) - 2) * 90 : ((v.af6) == 1 ? math.mod(v.as6, 4) * 90 : 0)",
+            "((v.af6) == 0 || (v.af6) == 9) ? (math.mod(v.as6, 4) - 2) * 90 : ((v.af6) == 1 ? math.mod(v.as6, 4) * 90 : 0)",
             0
           ]
         },
@@ -132,7 +133,7 @@
           ],
           "rotation": [
             0,
-            "(v.af7) == 0 ? (math.mod(v.as7, 4) - 2) * 90 : ((v.af7) == 1 ? math.mod(v.as7, 4) * 90 : 0)",
+            "((v.af7) == 0 || (v.af7) == 9) ? (math.mod(v.as7, 4) - 2) * 90 : ((v.af7) == 1 ? math.mod(v.as7, 4) * 90 : 0)",
             0
           ]
         },
@@ -144,7 +145,7 @@
           ],
           "rotation": [
             0,
-            "(v.af8) == 0 ? (math.mod(v.as8, 4) - 2) * 90 : ((v.af8) == 1 ? math.mod(v.as8, 4) * 90 : 0)",
+            "((v.af8) == 0 || (v.af8) == 9) ? (math.mod(v.as8, 4) - 2) * 90 : ((v.af8) == 1 ? math.mod(v.as8, 4) * 90 : 0)",
             0
           ]
         },
@@ -156,7 +157,7 @@
           ],
           "rotation": [
             0,
-            "(v.af9) == 0 ? (math.mod(v.as9, 4) - 2) * 90 : ((v.af9) == 1 ? math.mod(v.as9, 4) * 90 : 0)",
+            "((v.af9) == 0 || (v.af9) == 9) ? (math.mod(v.as9, 4) - 2) * 90 : ((v.af9) == 1 ? math.mod(v.as9, 4) * 90 : 0)",
             0
           ]
         },
@@ -168,7 +169,7 @@
           ],
           "rotation": [
             0,
-            "(v.af10) == 0 ? (math.mod(v.as10, 4) - 2) * 90 : ((v.af10) == 1 ? math.mod(v.as10, 4) * 90 : 0)",
+            "((v.af10) == 0 || (v.af10) == 9) ? (math.mod(v.as10, 4) - 2) * 90 : ((v.af10) == 1 ? math.mod(v.as10, 4) * 90 : 0)",
             0
           ]
         },
@@ -180,7 +181,7 @@
           ],
           "rotation": [
             0,
-            "(v.af11) == 0 ? (math.mod(v.as11, 4) - 2) * 90 : ((v.af11) == 1 ? math.mod(v.as11, 4) * 90 : 0)",
+            "((v.af11) == 0 || (v.af11) == 9) ? (math.mod(v.as11, 4) - 2) * 90 : ((v.af11) == 1 ? math.mod(v.as11, 4) * 90 : 0)",
             0
           ]
         },
@@ -192,7 +193,7 @@
           ],
           "rotation": [
             0,
-            "(v.af12) == 0 ? (math.mod(v.as12, 4) - 2) * 90 : ((v.af12) == 1 ? math.mod(v.as12, 4) * 90 : 0)",
+            "((v.af12) == 0 || (v.af12) == 9) ? (math.mod(v.as12, 4) - 2) * 90 : ((v.af12) == 1 ? math.mod(v.as12, 4) * 90 : 0)",
             0
           ]
         },
@@ -204,7 +205,7 @@
           ],
           "rotation": [
             0,
-            "(v.af13) == 0 ? (math.mod(v.as13, 4) - 2) * 90 : ((v.af13) == 1 ? math.mod(v.as13, 4) * 90 : 0)",
+            "((v.af13) == 0 || (v.af13) == 9) ? (math.mod(v.as13, 4) - 2) * 90 : ((v.af13) == 1 ? math.mod(v.as13, 4) * 90 : 0)",
             0
           ]
         },
@@ -216,7 +217,7 @@
           ],
           "rotation": [
             0,
-            "(v.af14) == 0 ? (math.mod(v.as14, 4) - 2) * 90 : ((v.af14) == 1 ? math.mod(v.as14, 4) * 90 : 0)",
+            "((v.af14) == 0 || (v.af14) == 9) ? (math.mod(v.as14, 4) - 2) * 90 : ((v.af14) == 1 ? math.mod(v.as14, 4) * 90 : 0)",
             0
           ]
         },
@@ -228,7 +229,7 @@
           ],
           "rotation": [
             0,
-            "(v.af15) == 0 ? (math.mod(v.as15, 4) - 2) * 90 : ((v.af15) == 1 ? math.mod(v.as15, 4) * 90 : 0)",
+            "((v.af15) == 0 || (v.af15) == 9) ? (math.mod(v.as15, 4) - 2) * 90 : ((v.af15) == 1 ? math.mod(v.as15, 4) * 90 : 0)",
             0
           ]
         },
@@ -240,7 +241,7 @@
           ],
           "rotation": [
             0,
-            "(v.af16) == 0 ? (math.mod(v.as16, 4) - 2) * 90 : ((v.af16) == 1 ? math.mod(v.as16, 4) * 90 : 0)",
+            "((v.af16) == 0 || (v.af16) == 9) ? (math.mod(v.as16, 4) - 2) * 90 : ((v.af16) == 1 ? math.mod(v.as16, 4) * 90 : 0)",
             0
           ]
         },
@@ -252,7 +253,7 @@
           ],
           "rotation": [
             0,
-            "(v.af17) == 0 ? (math.mod(v.as17, 4) - 2) * 90 : ((v.af17) == 1 ? math.mod(v.as17, 4) * 90 : 0)",
+            "((v.af17) == 0 || (v.af17) == 9) ? (math.mod(v.as17, 4) - 2) * 90 : ((v.af17) == 1 ? math.mod(v.as17, 4) * 90 : 0)",
             0
           ]
         },
@@ -264,7 +265,7 @@
           ],
           "rotation": [
             0,
-            "(v.af18) == 0 ? (math.mod(v.as18, 4) - 2) * 90 : ((v.af18) == 1 ? math.mod(v.as18, 4) * 90 : 0)",
+            "((v.af18) == 0 || (v.af18) == 9) ? (math.mod(v.as18, 4) - 2) * 90 : ((v.af18) == 1 ? math.mod(v.as18, 4) * 90 : 0)",
             0
           ]
         },
@@ -276,7 +277,7 @@
           ],
           "rotation": [
             0,
-            "(v.af19) == 0 ? (math.mod(v.as19, 4) - 2) * 90 : ((v.af19) == 1 ? math.mod(v.as19, 4) * 90 : 0)",
+            "((v.af19) == 0 || (v.af19) == 9) ? (math.mod(v.as19, 4) - 2) * 90 : ((v.af19) == 1 ? math.mod(v.as19, 4) * 90 : 0)",
             0
           ]
         },
@@ -288,7 +289,7 @@
           ],
           "rotation": [
             0,
-            "(v.af20) == 0 ? (math.mod(v.as20, 4) - 2) * 90 : ((v.af20) == 1 ? math.mod(v.as20, 4) * 90 : 0)",
+            "((v.af20) == 0 || (v.af20) == 9) ? (math.mod(v.as20, 4) - 2) * 90 : ((v.af20) == 1 ? math.mod(v.as20, 4) * 90 : 0)",
             0
           ]
         },
@@ -300,7 +301,7 @@
           ],
           "rotation": [
             0,
-            "(v.af21) == 0 ? (math.mod(v.as21, 4) - 2) * 90 : ((v.af21) == 1 ? math.mod(v.as21, 4) * 90 : 0)",
+            "((v.af21) == 0 || (v.af21) == 9) ? (math.mod(v.as21, 4) - 2) * 90 : ((v.af21) == 1 ? math.mod(v.as21, 4) * 90 : 0)",
             0
           ]
         },
@@ -312,7 +313,7 @@
           ],
           "rotation": [
             0,
-            "(v.af22) == 0 ? (math.mod(v.as22, 4) - 2) * 90 : ((v.af22) == 1 ? math.mod(v.as22, 4) * 90 : 0)",
+            "((v.af22) == 0 || (v.af22) == 9) ? (math.mod(v.as22, 4) - 2) * 90 : ((v.af22) == 1 ? math.mod(v.as22, 4) * 90 : 0)",
             0
           ]
         },
@@ -324,7 +325,7 @@
           ],
           "rotation": [
             0,
-            "(v.af23) == 0 ? (math.mod(v.as23, 4) - 2) * 90 : ((v.af23) == 1 ? math.mod(v.as23, 4) * 90 : 0)",
+            "((v.af23) == 0 || (v.af23) == 9) ? (math.mod(v.as23, 4) - 2) * 90 : ((v.af23) == 1 ? math.mod(v.as23, 4) * 90 : 0)",
             0
           ]
         },
@@ -336,7 +337,7 @@
           ],
           "rotation": [
             0,
-            "(v.af24) == 0 ? (math.mod(v.as24, 4) - 2) * 90 : ((v.af24) == 1 ? math.mod(v.as24, 4) * 90 : 0)",
+            "((v.af24) == 0 || (v.af24) == 9) ? (math.mod(v.as24, 4) - 2) * 90 : ((v.af24) == 1 ? math.mod(v.as24, 4) * 90 : 0)",
             0
           ]
         },
@@ -348,7 +349,7 @@
           ],
           "rotation": [
             0,
-            "(v.af25) == 0 ? (math.mod(v.as25, 4) - 2) * 90 : ((v.af25) == 1 ? math.mod(v.as25, 4) * 90 : 0)",
+            "((v.af25) == 0 || (v.af25) == 9) ? (math.mod(v.as25, 4) - 2) * 90 : ((v.af25) == 1 ? math.mod(v.as25, 4) * 90 : 0)",
             0
           ]
         }

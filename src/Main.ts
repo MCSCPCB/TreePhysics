@@ -38,6 +38,7 @@ import { captureTreeFoliageTint } from "@src/content/tree/foliage/TintSampling";
 import { createTreeLeafPhysicsRuntimeRepresentation } from "@src/content/tree/foliage/PhysicsRuntime";
 import { createLowPerformanceBranchPruningPlan } from "@src/content/tree/performance/BranchPruning";
 import { prepareTreeWorldRemoval } from "@src/content/tree/felling/WorldRemoval";
+import { resumeNestReleases } from "@src/content/tree/contraption/Nest";
 import { installPistonContraptionPhysics } from "@src/events/contraption/Piston";
 import { SelectionPlanner } from "@src/content/tree/felling/SelectionPlanner";
 import {
@@ -118,6 +119,8 @@ playerInteraction.setContraptionPlacementEffectHandler((contraption, block) => {
   contraptions.emitBlockPlacementEffects(contraption, block);
 });
 playerInteraction.setContraptionInteractHandler(containerInteraction);
+playerInteraction.useTreeItem = (player, contraption, block) =>
+  contraptions.useTreeItem(player, contraption, block);
 
 physicsWorld.setPerformanceLevelProvider(getTreePhysicsPerformanceLevel);
 physicsWorld.setCollisionShellProvider(() => (
@@ -273,7 +276,7 @@ physicsWorld.afterEvents.lavaEntry.subscribe(event => {
 
 physicsWorld.afterEvents.step.subscribe(event => {
   contraptions.tick(event.currentTick);
-  playerInteraction.tick(event.currentTick);
+  playerInteraction.tick(event.currentTick, contraptions.hasLiveContraptions);
   if (event.currentTick % IMPACT_COOLDOWN_PRUNE_INTERVAL_TICKS === 0) {
     pruneImpactCooldowns();
   }
@@ -295,6 +298,7 @@ installPistonContraptionPhysics(externalEffects, block => {
   treeBreakPlanner.invalidateNear(dimension, to);
 });
 containerInteraction.start();
+system.run(resumeNestReleases);
 playerInteraction.start();
 physicsWorld.start();
 
@@ -309,11 +313,12 @@ function executeTreeBreak(
   }
 
   const physicsDimension = configurePhysicsDimension(plan.dimension);
-  const motion = createChopMotion(player, plan.breakLocation);
+  const motion = plan.horizontalCut ? undefined : createChopMotion(player, plan.breakLocation);
   let created = 0;
 
   for (const component of plan.components) {
     let contraption: PhysicsContraption | undefined;
+    let preparedRemoval: ReturnType<typeof prepareTreeWorldRemoval> | undefined;
     try {
       const containsAddonTreeBlocks = component.blocks.some(block =>
         (block.kind === "log" || block.kind === "leaf")
@@ -327,11 +332,12 @@ function executeTreeBreak(
           block.kind !== "attachment" || isCollidingTreeAttachment(block.typeId)
         )
         : component.blocks;
-      const preparedRemoval = prepareTreeWorldRemoval(
+      preparedRemoval = prepareTreeWorldRemoval(
         plan.dimension,
         sourceBlocks,
         invalidateWorldMeshBatch
       );
+      preparedRemoval.captureNests();
       const liveBlocks = preparedRemoval.snapshots;
       const lowPerformance = getTreePhysicsPerformanceLevel() === TREE_PHYSICS_PERFORMANCE_LOW;
       const branchPruningPlan = lowPerformance
@@ -361,13 +367,13 @@ function executeTreeBreak(
         createContraptionBlock(block, plan.breakLocation)
       );
       contraption = physicsDimension.createContraption({
-        angularVelocity: motion.angularVelocity,
+        angularVelocity: motion?.angularVelocity,
         blocks: contraptionBlocks,
         foliageTint,
         location: blockCenter(plan.breakLocation),
         name: "Felled tree",
         runtimeRepresentation: createTreeLeafPhysicsRuntimeRepresentation(leafPhysicsPlan),
-        velocity: motion.velocity,
+        velocity: motion?.velocity,
         visualEntityTags: [createContraptionVisualTag(persistenceId, visualGeneration)]
       });
       const logCount = contraptionSnapshots.filter(block => block.kind === "log").length;
@@ -395,6 +401,7 @@ function executeTreeBreak(
       contraptions.commitRegistration(contraption);
       created++;
     } catch {
+      preparedRemoval?.cancel();
       contraption?.remove();
     }
   }
@@ -487,6 +494,7 @@ function createChopMotion(player: Player, breakLocation: Vector3): {
 }
 
 function invalidateWorldMesh(dimension: Dimension, location: Vector3): void {
+  playerInteraction.invalidateRays(dimension.id, [location]);
   if (!isWorldMeshCacheEnabled()) return;
   physicsWorld.invalidateWorldMesh(dimension, location, 0);
 }
@@ -495,7 +503,9 @@ function invalidateWorldMeshBatch(
   dimension: Dimension,
   locations: readonly Vector3[]
 ): void {
-  if (locations.length === 0 || !isWorldMeshCacheEnabled()) return;
+  if (locations.length === 0) return;
+  playerInteraction.invalidateRays(dimension.id, locations);
+  if (!isWorldMeshCacheEnabled()) return;
   physicsWorld.invalidateWorldMeshBatch(dimension, locations);
 }
 

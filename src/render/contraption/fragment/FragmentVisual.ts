@@ -2,6 +2,7 @@ import type { PhysicsContraptionBlockVisual } from "@src/physics/core/Types";
 import {
   leafFamily,
   logFamily,
+  shelfMushroomQuarterTurns,
   type CapturedTreeBlock
 } from "@src/content/tree/block/Blocks";
 
@@ -16,7 +17,11 @@ export const TREE_FRAGMENT_FAMILIES = [
   "mangrove",
   "pale_oak",
   "azalea",
-  "flowering_azalea"
+  "flowering_azalea",
+  "poplar",
+  "red_poplar",
+  "orange_poplar",
+  "yellow_poplar"
 ] as const;
 
 export const TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
@@ -28,7 +33,8 @@ export const TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
   "vine",
   "mangrove_roots",
   "muddy_mangrove_roots",
-  "creaking_heart"
+  "creaking_heart",
+  "shelf_mushroom"
 ] as const;
 
 const TREE_LOG_FRAGMENT_TYPE_IDS = [
@@ -69,7 +75,11 @@ const TREE_LOG_FRAGMENT_TYPE_IDS = [
   "minecraft:stripped_dark_oak_wood",
   "minecraft:stripped_cherry_wood",
   "minecraft:stripped_mangrove_wood",
-  "minecraft:stripped_pale_oak_wood"
+  "minecraft:stripped_pale_oak_wood",
+  "minecraft:poplar_log",
+  "minecraft:stripped_poplar_log",
+  "minecraft:poplar_wood",
+  "minecraft:stripped_poplar_wood"
 ] as const;
 
 const TREE_LEAF_FRAGMENT_TYPE_IDS = [
@@ -86,7 +96,10 @@ const TREE_LEAF_FRAGMENT_TYPE_IDS = [
   "minecraft:pale_oak_leaves",
   "minecraft:azalea_leaves",
   "minecraft:azalea_leaves_flowered",
-  "minecraft:flowering_azalea_leaves"
+  "minecraft:flowering_azalea_leaves",
+  "minecraft:red_poplar_leaves",
+  "minecraft:orange_poplar_leaves",
+  "minecraft:yellow_poplar_leaves"
 ] as const;
 
 // One shared 3-bit log slot state scheme is produced by encodeLogAxis and read
@@ -186,6 +199,12 @@ export function createFragmentVisual(
     case "minecraft:cocoa": {
       const state = encodeCocoaState(block);
       return state === undefined ? undefined : attachmentVisual("cocoa", state);
+    }
+    case "minecraft:shelf_mushroom": {
+      const direction = shelfMushroomQuarterTurns(block.states);
+      const growth = integerState(block, 0, 1, "growth");
+      if (direction === undefined || growth === undefined) return undefined;
+      return attachmentVisual("shelf_mushroom", growth * 4 + direction);
     }
     case "minecraft:hanging_roots":
       return attachmentVisual("hanging_roots", 0);

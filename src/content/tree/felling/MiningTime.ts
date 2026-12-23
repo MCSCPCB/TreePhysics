@@ -74,5 +74,6 @@ const EDITABLE_BLOCK_HARDNESS: Readonly<Record<string, number>> = {
   "minecraft:hanging_roots": 0.2,
   "minecraft:mangrove_propagule": 0.2,
   "minecraft:pale_hanging_moss": 0.2,
-  "minecraft:vine": 0.2
+  "minecraft:vine": 0.2,
+  "minecraft:shelf_mushroom": 0
 };

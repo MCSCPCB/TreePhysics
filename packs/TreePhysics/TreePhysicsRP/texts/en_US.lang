@@ -1,4 +1,4 @@
-pack.name=Tree Physics Resource Pack 1.0.2
+pack.name=Tree Physics Resource Pack 1.0.3
 pack.description=Made by: MINECRAFT-SCPCB
 
 subpack.treephysics.default=Default: Default
@@ -6,6 +6,8 @@ subpack.treephysics.compatible=Compatible: Compatibility (No Configuration UI)
 
 tile.treephysics:natural_tree_root.name=Block
 tile.treephysics:interaction_target.name=Contraption
+tile.treephysics:interaction_placement_carrier.name=Contraption
+item.treephysics:interaction_placement_item.name=Contraption
 
 entity.treephysics:block.name=Contraption
 entity.treephysics:block_carrier.name=Contraption
@@ -13,6 +15,7 @@ entity.treephysics:fragment_carrier.name=Contraption
 entity.treephysics:block_collider.name=Contraption
 entity.treephysics:block_outline.name=Contraption
 entity.treephysics:block_crack.name=Contraption
+entity.treephysics:interaction_placement_storage.name=Contraption
 entity.treephysics:chest.name=Chest
 entity.treephysics:attachment_fragment.name=Contraption
 entity.treephysics:leaf_fragment.name=Contraption

@@ -17,6 +17,7 @@ const MANGROVE_SWAMP_FOLIAGE_COLOR = color(0x8d, 0xb1, 0x27);
 const BIRCH_FOLIAGE_COLOR = color(0x80, 0xa7, 0x55);
 const EVERGREEN_FOLIAGE_COLOR = color(0x61, 0x99, 0x61);
 const CHERRY_GROVE_FOLIAGE_COLOR = color(0xb6, 0xdb, 0x61);
+const DAPPLED_FOREST_FOLIAGE_COLOR = color(0xe6, 0x8e, 0x30);
 const PALE_GARDEN_FOLIAGE_COLOR = color(0x87, 0x8d, 0x76);
 
 export interface TreeParticleFoliageColor {
@@ -44,9 +45,10 @@ export function resolveTreeParticleFoliageColor(
   if (kind === FOLIAGE_COLORMAP_BIRCH) return BIRCH_FOLIAGE_COLOR;
   if (kind === FOLIAGE_COLORMAP_EVERGREEN) return EVERGREEN_FOLIAGE_COLOR;
   if (kind === FOLIAGE_COLORMAP_FIXED) {
-    return field.uAtLocalOrigin >= 0.5
-      ? PALE_GARDEN_FOLIAGE_COLOR
-      : CHERRY_GROVE_FOLIAGE_COLOR;
+    // Match the 3 / 2 / 3 texel bands in textures/colormap/foliage_fixed.tga.
+    if (field.uAtLocalOrigin < 3 / 8) return CHERRY_GROVE_FOLIAGE_COLOR;
+    if (field.uAtLocalOrigin < 5 / 8) return DAPPLED_FOREST_FOLIAGE_COLOR;
+    return PALE_GARDEN_FOLIAGE_COLOR;
   }
   const colorAt = sampleVanillaFoliageColor(
     foliageFieldCoordinate(field, localLocation, "u"),
@@ -66,6 +68,9 @@ function foliageColormapKindForTreeFamily(
     || family === "pale_oak"
     || family === "azalea"
     || family === "flowering_azalea"
+    || family === "red_poplar"
+    || family === "orange_poplar"
+    || family === "yellow_poplar"
   ) return FOLIAGE_COLORMAP_DISABLED;
   return biomeKind;
 }

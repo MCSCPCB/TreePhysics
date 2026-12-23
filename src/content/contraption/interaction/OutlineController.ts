@@ -99,6 +99,7 @@ export interface ContraptionRaycastResult {
 }
 
 interface RayCache {
+  readonly dimensionId: string;
   readonly contraptionRevision: number;
   readonly result?: ContraptionRaycastResult;
   readonly tick: number;
@@ -209,6 +210,7 @@ export class ContraptionOutlineController {
   #startupCleanupScheduled = false;
   #breakHandler?: ContraptionBlockBreakHandler;
   #miningEffectHandler?: ContraptionBlockMiningEffectHandler;
+  resolvePlacementItem?: (player: Player) => ItemStack | undefined;
   #placeHandler?: ContraptionBlockPlaceHandler;
   #placementEffectHandler?: ContraptionBlockPlacementEffectHandler;
   #interactionTargetSuppressor?: InteractionTargetSuppressor;
@@ -281,10 +283,40 @@ export class ContraptionOutlineController {
     this.#finishFades(currentTick);
   }
 
-  captureActionTarget(player: Player): ContraptionOutlineActionTarget | undefined {
-    if (!this.#startupCleanupComplete) return undefined;
+  invalidateRays(dimensionId: string, cells: readonly Vector3[]): void {
+    for (const state of this.#states.values()) {
+      const cached = state.rayCache;
+      if (cached?.dimensionId !== dimensionId || !cached.result
+        || !rayTouchesChanges(cached.result, cells)) continue;
+      state.rayCache = undefined;
+      state.lastRayTick = -Infinity;
+      state.interactionTargetDirty = true;
+    }
+  }
+
+  canPrepareChest(player: Player, item: ItemStack): boolean {
+    if (!this.#startupCleanupComplete || item.typeId !== "minecraft:chest") return false;
     const result = this.#raycastForEvent(player);
+    return !!result?.contraption.supportsFragmentBlockPlacement
+      && canPlayerPlaceContraptionBlock(player, item, result.hit.block.typeId)
+      && !!this.#getPlacementTarget(result, item);
+  }
+
+  captureToolTarget(player: Player): ContraptionRaycastResult | undefined {
+    return this.#startupCleanupComplete ? this.#raycastForEvent(player) : undefined;
+  }
+
+  captureActionTarget(player: Player): ContraptionOutlineActionTarget | undefined {
+    const result = this.captureToolTarget(player);
     return result ? actionTargetFromResult(result) : undefined;
+  }
+
+  /** Bootstrap a standing tool's native click target only on an eligible hit.
+   * Once tracked, the normal outline tick owns movement and proxy cleanup. */
+  prepareStandingTool(player: Player, accepts: (block: PhysicsContraptionBlock) => boolean): void {
+    if (this.#states.has(player.id)) return;
+    const result = this.captureToolTarget(player);
+    if (!result || !accepts(result.hit.block)) this.#states.delete(player.id);
   }
 
   isManagedInteractionTarget(dimension: Dimension, block: Block): boolean {
@@ -338,7 +370,7 @@ export class ContraptionOutlineController {
     itemStack: ItemStack,
     expected?: ContraptionOutlineActionTarget
   ): void {
-    if (!this.#startupCleanupComplete || !BlockTypes.get(itemStack.typeId)) return;
+    if (!this.#startupCleanupComplete || itemStack.typeId !== "minecraft:chest") return;
     const result = this.#validatedActionResult(player, expected);
     if (!result) return;
     if (!canPlayerPlaceContraptionBlock(player, itemStack, result.hit.block.typeId)) return;
@@ -435,7 +467,7 @@ export class ContraptionOutlineController {
     const dimension = this.#physicsWorld.getExistingDimension(player.dimension);
     const contraptionMoving = state.rayCache?.result?.contraption.body.isActive === true
       || state.rayCache?.contraptionRevision !== contraptionRevisionOf(dimension);
-    const refresh = shouldRefreshOutlineRay(
+    const refresh = state.rayCache?.dimensionId !== player.dimension.id || shouldRefreshOutlineRay(
       state.mode,
       currentTick - state.lastRayTick,
       viewChanged,
@@ -443,6 +475,7 @@ export class ContraptionOutlineController {
     );
     if (refresh) {
       state.rayCache = {
+        dimensionId: player.dimension.id,
         contraptionRevision: contraptionRevisionOf(dimension),
         result: this.#raycastPlayerAssemblies(player, origin, direction),
         tick: currentTick
@@ -660,7 +693,7 @@ export class ContraptionOutlineController {
         player.id,
         player.dimension,
         result.origin,
-        result.hit.location,
+        result.hit.displayLocation ?? result.hit.location,
         result.direction,
         player.inputInfo.lastInputModeUsed === InputMode.Touch
       );
@@ -788,7 +821,7 @@ export class ContraptionOutlineController {
     if (state.mode === "block") {
       // The preview outline is a pure function of these inputs, so an input
       // signature can gate all placement resolution and edge building.
-      const item = selectedItem(player);
+      const item = this.resolvePlacementItem?.(player) ?? selectedItem(player);
       const target = result.hit.block.localLocation;
       const normal = result.hit.localNormal;
       const signature = `b|${record.contentRevision}:${blockKey(target)}:`
@@ -845,7 +878,7 @@ export class ContraptionOutlineController {
   }
 
   #getPlacementTarget(result: ContraptionRaycastResult, itemStack: ItemStack): Vector3 | undefined {
-    if (!BlockTypes.get(itemStack.typeId)) return undefined;
+    if (itemStack.typeId !== "minecraft:chest") return undefined;
     const target = {
       x: result.hit.block.localLocation.x + result.hit.localNormal.x,
       y: result.hit.block.localLocation.y + result.hit.localNormal.y,
@@ -883,6 +916,7 @@ export class ContraptionOutlineController {
     const dimension = this.#physicsWorld.getExistingDimension(player.dimension);
     if (
       state.rayCache?.tick === system.currentTick
+      && state.rayCache.dimensionId === player.dimension.id
       && state.rayCache.contraptionRevision === contraptionRevisionOf(dimension)
       && state.lastDirection !== undefined
       && !hasViewDirectionChanged(state.lastDirection, direction)
@@ -891,6 +925,7 @@ export class ContraptionOutlineController {
     ) return state.rayCache.result;
     const result = this.#raycastPlayerAssemblies(player, origin, direction);
     state.rayCache = {
+      dimensionId: player.dimension.id,
       contraptionRevision: contraptionRevisionOf(dimension),
       result,
       tick: system.currentTick
@@ -917,12 +952,13 @@ export class ContraptionOutlineController {
     )) {
       if (!contraption.isValid) continue;
       const hit = contraption.raycast(origin, direction, INTERACTION_REACH, {
+        displayPose: true,
         skipContainingBlock: true
       });
       if (!hit || (closest && hit.distance >= closest.hit.distance)) continue;
       closest = { contraption, direction, hit, origin };
     }
-    if (!closest || worldBlockPrecedes(player, origin, direction, closest.hit.distance)) {
+    if (!closest || worldBlockPrecedes(player, closest)) {
       return undefined;
     }
     return closest;
@@ -989,8 +1025,11 @@ function consumeSelectedBlock(player: Player, usedItem: ItemStack): ItemStack | 
     throw new Error(`Player ${player.id}'s selected block changed before placement commit.`);
   }
   const previous = selected.clone();
-  selected.amount -= 1;
-  container.setItem(player.selectedSlotIndex, selected.amount > 0 ? selected : undefined);
+  if (selected.amount === 1) container.setItem(player.selectedSlotIndex, undefined);
+  else {
+    selected.amount--;
+    container.setItem(player.selectedSlotIndex, selected);
+  }
   return previous;
 }
 
@@ -1006,29 +1045,59 @@ function selectedItem(player: Player): ItemStack | undefined {
     return undefined;
   }
 }
-//
-function worldBlockPrecedes(
-  player: Player,
-  origin: Vector3,
-  direction: Vector3,
-  contraptionDistance: number
-): boolean {
+
+/** A player aims at a delayed display pose but acts on the live point. */
+export function worldBlockPrecedes(player: Player, result: ContraptionRaycastResult): boolean {
+  const { origin, direction, hit: target } = result;
   try {
     const hit = player.getBlockFromViewDirection({
       includeLiquidBlocks: false,
       includePassableBlocks: false,
       maxDistance: INTERACTION_REACH
     });
-    if (!hit) return false;
-    const point = {
-      x: hit.block.location.x + hit.faceLocation.x,
-      y: hit.block.location.y + hit.faceLocation.y,
-      z: hit.block.location.z + hit.faceLocation.z
-    };
-    const blockDistance = dot(subtract(point, origin), direction);
-    return blockDistance >= 0
-      && blockDistance + WORLD_BLOCK_OCCLUSION_EPSILON < contraptionDistance;
+    if (hit) {
+      const point = {
+        x: hit.block.location.x + hit.faceLocation.x,
+        y: hit.block.location.y + hit.faceLocation.y,
+        z: hit.block.location.z + hit.faceLocation.z
+      };
+      const distance = dot(subtract(point, origin), direction);
+      if (distance >= 0 && distance + WORLD_BLOCK_OCCLUSION_EPSILON < target.distance) return true;
+    }
+    if (!target.displayLocation || squaredDistance(target.displayLocation, target.location) < 1e-10) return false;
+    const live = subtract(target.location, origin);
+    const length = Math.hypot(live.x, live.y, live.z);
+    if (length <= WORLD_BLOCK_OCCLUSION_EPSILON) return false;
+    return !!player.dimension.getBlockFromRay(origin, normalize(live), {
+      includeLiquidBlocks: false,
+      includePassableBlocks: false,
+      maxDistance: length - WORLD_BLOCK_OCCLUSION_EPSILON
+    });
   } catch {
-    return false;
+    return true;
   }
+}
+
+function crossesCell(a: Vector3, b: Vector3, p: Vector3): boolean {
+  let lo = 0, hi = 1;
+  for (const axis of RAY_AXES) {
+    const d = b[axis] - a[axis], min = p[axis] - a[axis];
+    if (d === 0) {
+      if (min > 0 || min < -1) return false;
+    } else {
+      lo = Math.max(lo, (d > 0 ? min : min + 1) / d);
+      hi = Math.min(hi, (d > 0 ? min + 1 : min) / d);
+      if (hi < lo) return false;
+    }
+  }
+  return true;
+}
+
+const RAY_AXES = ["x", "y", "z"] as const;
+export function rayTouchesChanges({origin, hit}: ContraptionRaycastResult, cells: readonly Vector3[]): boolean {
+  for (const cell of cells) {
+    if (crossesCell(origin, hit.location, cell)
+      || (hit.displayLocation && crossesCell(origin, hit.displayLocation, cell))) return true;
+  }
+  return false;
 }

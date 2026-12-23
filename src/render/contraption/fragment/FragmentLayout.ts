@@ -72,10 +72,9 @@ export const TREE_COMPACT_LEAF_FRAGMENT_WORD_COUNT = Math.ceil(
 export const TREE_ATTACHMENT_FRAGMENT_SLOT_COUNT = 26;
 export const TREE_FRAGMENT_ORIGIN_BIAS = 1024;
 export const TREE_FRAGMENT_ORIGIN_SIZE = 2048;
-// packAttachmentOriginY stacks one occupancy bit per attachment family above
-// the packed origin, so anything packed higher starts at 2 ** family-count.
+// Logical occupancy mask. On the wire the pose-ready bit follows the first nine families.
 export const ATTACHMENT_FAMILY_MASK_SIZE =
-  2 ** TREE_ATTACHMENT_FRAGMENT_FAMILIES.length; // = 2 ** 9 = 512
+  2 ** TREE_ATTACHMENT_FRAGMENT_FAMILIES.length;
 
 export interface FragmentSlotAssignment {
   bitCount: number;

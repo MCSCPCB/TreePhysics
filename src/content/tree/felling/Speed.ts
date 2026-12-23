@@ -15,6 +15,10 @@ const AXE_SPEEDS: Readonly<Record<string, number>> = {
   "minecraft:wooden_axe": 2
 };
 
+export function isVanillaAxe(typeId: string): boolean {
+  return AXE_SPEEDS[typeId] !== undefined;
+}
+
 export interface TreeFellingToolProfile {
   /** Always a normalized non-negative integer (see normalizeEfficiencyLevel). */
   efficiencyLevel: number;

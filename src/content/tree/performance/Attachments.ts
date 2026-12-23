@@ -44,7 +44,8 @@ const TREE_ATTACHMENT_CONTROLLER_COUNT_BY_FAMILY: Readonly<Record<
   mangrove_roots: 2,
   muddy_mangrove_roots: 2,
   pale_hanging_moss: 2,
-  vine: 27
+  vine: 27,
+  shelf_mushroom: 2
 };
 
 const ATTACHMENT_PERFORMANCE_THRESHOLDS: Readonly<Record<

@@ -70,6 +70,10 @@ export class BlockRenderer implements ContraptionRenderer {
     return this.#initialPoseDeferred
       || this.#cubeFragments?.initialPoseDeferred === true;
   }
+  get hasPendingVisualRiders(): boolean {
+    return this.#cubeFragments?.hasPendingVisualRiders === true
+      || this.#carriers.some(c => !c.dedicatedToPersistentRiders && c.pendingRiderIds.size > 0);
+  }
   get supportsBlockAddition(): boolean { return this.#spawnEntity !== undefined; }
   get visualRotation(): Readonly<Vector3> { return this.#publishedVisualRotation; }
   get visualAnchorLocal(): Vector3 { return { ...this.#visualAnchor }; }
@@ -248,6 +252,14 @@ export class BlockRenderer implements ContraptionRenderer {
     return this.#assignments.has(blockKey);
   }
 
+  setLogBlockVisualState(blockKey: string, _state: number, itemTypeId: string): boolean {
+    const assignment = this.#assignments.get(blockKey);
+    if (!assignment?.entity.isValid) return false;
+    return assignment.entity.runCommand(
+      `replaceitem entity @s slot.weapon.${assignment.slot} 0 ${itemTypeId}`
+    ).successCount > 0;
+  }
+
   attachAuxiliaryRider(entity: Entity): boolean {
     if (!entity.isValid) return false;
     const carrier = this.#carriers.find(value => (
@@ -346,7 +358,7 @@ export class BlockRenderer implements ContraptionRenderer {
     }
   }
 
-  rebaseVisualAnchor(_blocks: readonly PhysicsContraptionBlock[]): void {}
+  rebaseVisualAnchor(_blocks: readonly PhysicsContraptionBlock[]): boolean { return false; }
 
   addBlocks(blocks: readonly PhysicsContraptionBlock[]): void {
     if (!this.#spawnEntity) {
@@ -395,6 +407,7 @@ export class BlockRenderer implements ContraptionRenderer {
     if (!this.#body.isValid) return writes;
     const sleeping = this.#body.isSleeping === true;
     if (!force && sleeping && this.#sleepingAtLastSync) return writes;
+    force ||= sleeping;
     this.#sleepingAtLastSync = sleeping;
     const rotation = getContinuousVisualRotation(this.#body, this.#visualRotation);
     this.#visualRotation = rotation;
@@ -443,18 +456,18 @@ export class BlockRenderer implements ContraptionRenderer {
         writes++;
       }
     }
-    for (const visual of this.#visualsByEntityId.values()) {
-      const entity = visual.entity;
-      if (!entity.isValid) {
-        this.#knownIntegrityFailure = true;
-        continue;
-      }
-      if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
-      if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
-      if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
-      if (pitchChanged || yawChanged || rollChanged) writes++;
-    }
     if (pitchChanged || yawChanged || rollChanged) {
+      for (const visual of this.#visualsByEntityId.values()) {
+        const entity = visual.entity;
+        if (!entity.isValid) {
+          this.#knownIntegrityFailure = true;
+          continue;
+        }
+        if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
+        if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
+        if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
+        writes++;
+      }
       for (const carrier of this.#carriers) {
         if (carrier.auxiliaryRiderIds.size === 0) continue;
         for (const rider of nativeRiders(carrier.entity)) {

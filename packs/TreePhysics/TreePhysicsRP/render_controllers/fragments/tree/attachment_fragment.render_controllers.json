@@ -10086,6 +10086,196 @@
           "variant_25": "v.ap25 >= 1 && (v.af25) == 8 && (math.floor(v.as25 / 3) == 2 && math.mod(v.as25, 3) == 2)"
         }
       ]
+    },
+    "controller.render.treephysics.attachment_fragment.shelf_mushroom_small": {
+      "geometry": "Geometry.geometry_shelf_mushroom_small",
+      "light_color_multiplier": 0.88,
+      "materials": [
+        {
+          "*": "Material.cutout"
+        }
+      ],
+      "textures": [
+        "Texture.texture_shelf_mushroom_small"
+      ],
+      "part_visibility": [
+        {
+          "*": false
+        },
+        {
+          "slot_0": "v.ap0 >= 1 && (v.af0) == 9 && (math.floor(v.as0 / 4) == 0)"
+        },
+        {
+          "slot_1": "v.ap1 >= 1 && (v.af1) == 9 && (math.floor(v.as1 / 4) == 0)"
+        },
+        {
+          "slot_2": "v.ap2 >= 1 && (v.af2) == 9 && (math.floor(v.as2 / 4) == 0)"
+        },
+        {
+          "slot_3": "v.ap3 >= 1 && (v.af3) == 9 && (math.floor(v.as3 / 4) == 0)"
+        },
+        {
+          "slot_4": "v.ap4 >= 1 && (v.af4) == 9 && (math.floor(v.as4 / 4) == 0)"
+        },
+        {
+          "slot_5": "v.ap5 >= 1 && (v.af5) == 9 && (math.floor(v.as5 / 4) == 0)"
+        },
+        {
+          "slot_6": "v.ap6 >= 1 && (v.af6) == 9 && (math.floor(v.as6 / 4) == 0)"
+        },
+        {
+          "slot_7": "v.ap7 >= 1 && (v.af7) == 9 && (math.floor(v.as7 / 4) == 0)"
+        },
+        {
+          "slot_8": "v.ap8 >= 1 && (v.af8) == 9 && (math.floor(v.as8 / 4) == 0)"
+        },
+        {
+          "slot_9": "v.ap9 >= 1 && (v.af9) == 9 && (math.floor(v.as9 / 4) == 0)"
+        },
+        {
+          "slot_10": "v.ap10 >= 1 && (v.af10) == 9 && (math.floor(v.as10 / 4) == 0)"
+        },
+        {
+          "slot_11": "v.ap11 >= 1 && (v.af11) == 9 && (math.floor(v.as11 / 4) == 0)"
+        },
+        {
+          "slot_12": "v.ap12 >= 1 && (v.af12) == 9 && (math.floor(v.as12 / 4) == 0)"
+        },
+        {
+          "slot_13": "v.ap13 >= 1 && (v.af13) == 9 && (math.floor(v.as13 / 4) == 0)"
+        },
+        {
+          "slot_14": "v.ap14 >= 1 && (v.af14) == 9 && (math.floor(v.as14 / 4) == 0)"
+        },
+        {
+          "slot_15": "v.ap15 >= 1 && (v.af15) == 9 && (math.floor(v.as15 / 4) == 0)"
+        },
+        {
+          "slot_16": "v.ap16 >= 1 && (v.af16) == 9 && (math.floor(v.as16 / 4) == 0)"
+        },
+        {
+          "slot_17": "v.ap17 >= 1 && (v.af17) == 9 && (math.floor(v.as17 / 4) == 0)"
+        },
+        {
+          "slot_18": "v.ap18 >= 1 && (v.af18) == 9 && (math.floor(v.as18 / 4) == 0)"
+        },
+        {
+          "slot_19": "v.ap19 >= 1 && (v.af19) == 9 && (math.floor(v.as19 / 4) == 0)"
+        },
+        {
+          "slot_20": "v.ap20 >= 1 && (v.af20) == 9 && (math.floor(v.as20 / 4) == 0)"
+        },
+        {
+          "slot_21": "v.ap21 >= 1 && (v.af21) == 9 && (math.floor(v.as21 / 4) == 0)"
+        },
+        {
+          "slot_22": "v.ap22 >= 1 && (v.af22) == 9 && (math.floor(v.as22 / 4) == 0)"
+        },
+        {
+          "slot_23": "v.ap23 >= 1 && (v.af23) == 9 && (math.floor(v.as23 / 4) == 0)"
+        },
+        {
+          "slot_24": "v.ap24 >= 1 && (v.af24) == 9 && (math.floor(v.as24 / 4) == 0)"
+        },
+        {
+          "slot_25": "v.ap25 >= 1 && (v.af25) == 9 && (math.floor(v.as25 / 4) == 0)"
+        }
+      ]
+    },
+    "controller.render.treephysics.attachment_fragment.shelf_mushroom_large": {
+      "geometry": "Geometry.geometry_shelf_mushroom_large",
+      "light_color_multiplier": 0.88,
+      "materials": [
+        {
+          "*": "Material.cutout"
+        }
+      ],
+      "textures": [
+        "Texture.texture_shelf_mushroom_large"
+      ],
+      "part_visibility": [
+        {
+          "*": false
+        },
+        {
+          "slot_0": "v.ap0 >= 1 && (v.af0) == 9 && (math.floor(v.as0 / 4) == 1)"
+        },
+        {
+          "slot_1": "v.ap1 >= 1 && (v.af1) == 9 && (math.floor(v.as1 / 4) == 1)"
+        },
+        {
+          "slot_2": "v.ap2 >= 1 && (v.af2) == 9 && (math.floor(v.as2 / 4) == 1)"
+        },
+        {
+          "slot_3": "v.ap3 >= 1 && (v.af3) == 9 && (math.floor(v.as3 / 4) == 1)"
+        },
+        {
+          "slot_4": "v.ap4 >= 1 && (v.af4) == 9 && (math.floor(v.as4 / 4) == 1)"
+        },
+        {
+          "slot_5": "v.ap5 >= 1 && (v.af5) == 9 && (math.floor(v.as5 / 4) == 1)"
+        },
+        {
+          "slot_6": "v.ap6 >= 1 && (v.af6) == 9 && (math.floor(v.as6 / 4) == 1)"
+        },
+        {
+          "slot_7": "v.ap7 >= 1 && (v.af7) == 9 && (math.floor(v.as7 / 4) == 1)"
+        },
+        {
+          "slot_8": "v.ap8 >= 1 && (v.af8) == 9 && (math.floor(v.as8 / 4) == 1)"
+        },
+        {
+          "slot_9": "v.ap9 >= 1 && (v.af9) == 9 && (math.floor(v.as9 / 4) == 1)"
+        },
+        {
+          "slot_10": "v.ap10 >= 1 && (v.af10) == 9 && (math.floor(v.as10 / 4) == 1)"
+        },
+        {
+          "slot_11": "v.ap11 >= 1 && (v.af11) == 9 && (math.floor(v.as11 / 4) == 1)"
+        },
+        {
+          "slot_12": "v.ap12 >= 1 && (v.af12) == 9 && (math.floor(v.as12 / 4) == 1)"
+        },
+        {
+          "slot_13": "v.ap13 >= 1 && (v.af13) == 9 && (math.floor(v.as13 / 4) == 1)"
+        },
+        {
+          "slot_14": "v.ap14 >= 1 && (v.af14) == 9 && (math.floor(v.as14 / 4) == 1)"
+        },
+        {
+          "slot_15": "v.ap15 >= 1 && (v.af15) == 9 && (math.floor(v.as15 / 4) == 1)"
+        },
+        {
+          "slot_16": "v.ap16 >= 1 && (v.af16) == 9 && (math.floor(v.as16 / 4) == 1)"
+        },
+        {
+          "slot_17": "v.ap17 >= 1 && (v.af17) == 9 && (math.floor(v.as17 / 4) == 1)"
+        },
+        {
+          "slot_18": "v.ap18 >= 1 && (v.af18) == 9 && (math.floor(v.as18 / 4) == 1)"
+        },
+        {
+          "slot_19": "v.ap19 >= 1 && (v.af19) == 9 && (math.floor(v.as19 / 4) == 1)"
+        },
+        {
+          "slot_20": "v.ap20 >= 1 && (v.af20) == 9 && (math.floor(v.as20 / 4) == 1)"
+        },
+        {
+          "slot_21": "v.ap21 >= 1 && (v.af21) == 9 && (math.floor(v.as21 / 4) == 1)"
+        },
+        {
+          "slot_22": "v.ap22 >= 1 && (v.af22) == 9 && (math.floor(v.as22 / 4) == 1)"
+        },
+        {
+          "slot_23": "v.ap23 >= 1 && (v.af23) == 9 && (math.floor(v.as23 / 4) == 1)"
+        },
+        {
+          "slot_24": "v.ap24 >= 1 && (v.af24) == 9 && (math.floor(v.as24 / 4) == 1)"
+        },
+        {
+          "slot_25": "v.ap25 >= 1 && (v.af25) == 9 && (math.floor(v.as25 / 4) == 1)"
+        }
+      ]
     }
   }
 }

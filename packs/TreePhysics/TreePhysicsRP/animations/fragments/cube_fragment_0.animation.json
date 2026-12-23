@@ -7,7 +7,7 @@
         "root": { "scale": "v.pose_ready", "rotation": ["-q.body_x_rotation", "-q.body_y_rotation", 0] },
         "pitch": { "rotation": ["v.pitch", 0, 0] },
         "roll": { "rotation": [0, 0, "-v.roll"] },
-        "yaw": { "rotation": [0, "-v.yaw", 0] },
+        "yaw": { "position": ["v.tp_on ? ((v.tp_bx-v.tp_car_x)+v.tp_x+(v.tp_car_x-v.tp_from_x)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_by-v.tp_car_y)+v.tp_y+(v.tp_car_y-v.tp_from_y)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_bz-v.tp_car_z)+v.tp_z+(v.tp_car_z-v.tp_from_z)*v.tp_lag)*-16 : 0"], "rotation": [0, "-v.yaw", 0] },
         "fragment_offset": { "position": ["(math.mod(q.property('treephysics:origin_xz'), 2048) - 1024) * 16", "(q.property('treephysics:origin_y') - 1024) * 16", "-(math.floor(q.property('treephysics:origin_xz') / 2048) - 1024) * 16"] },
         "slot_0": { "scale": "v.c0 > 0", "position": ["v.sparse ? math.mod(math.floor(v.s0 / 64), 64) * 16 : math.mod(0, v.layout_width) * 16","v.sparse ? math.mod(math.floor(v.s0 / 4096), 64) * 16 : math.floor(0 / v.layout_plane) * 16","v.sparse ? -math.mod(math.floor(v.s0 / 262144), 64) * 16 : -math.mod(math.floor(0 / v.layout_width), v.layout_depth) * 16"], "rotation": [0, "180 + (v.c0 - 1) * 90", 0] },
         "slot_1": { "scale": "v.c1 > 0", "position": ["v.sparse ? math.mod(math.floor(v.s1 / 64), 64) * 16 : math.mod(1, v.layout_width) * 16","v.sparse ? math.mod(math.floor(v.s1 / 4096), 64) * 16 : math.floor(1 / v.layout_plane) * 16","v.sparse ? -math.mod(math.floor(v.s1 / 262144), 64) * 16 : -math.mod(math.floor(1 / v.layout_width), v.layout_depth) * 16"], "rotation": [0, "180 + (v.c1 - 1) * 90", 0] },

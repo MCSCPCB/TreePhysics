@@ -236,6 +236,7 @@ function createPartialColliderChildren(
   shape: readonly PhysicsBlockCollisionBox[]
 ): CompoundChild[] {
   return shape.map(box => ({
+    blockMaterialTypeId: block.typeId === "minecraft:shelf_mushroom" ? block.typeId : undefined,
     collider: {
       size: {
         x: box.max.x - box.min.x,

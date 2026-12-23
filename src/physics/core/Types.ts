@@ -34,6 +34,8 @@ export type PhysicsBodyCompoundChildCollider =
   | PhysicsBodyConvexCollider;
 
 export interface PhysicsBodyCompoundColliderChild {
+  /** Optional per-shape material from the registered world block properties. */
+  blockMaterialTypeId?: string;
   collider: PhysicsBodyCompoundChildCollider;
   collisionTag?: PhysicsCollisionTag;
   collisionResponse?: boolean;
@@ -251,6 +253,8 @@ export interface PhysicsContraptionRaycastHit {
   readonly block: PhysicsContraptionBlock;
   readonly distance: number;
   readonly face: PhysicsContraptionBlockFace;
+  /** Point on the visible ray. `location` follows the real body for impulses. */
+  readonly displayLocation?: Vector3;
   readonly localLocation: Vector3;
   readonly localNormal: Vector3;
   readonly location: Vector3;
@@ -258,6 +262,8 @@ export interface PhysicsContraptionRaycastHit {
 }
 
 export interface PhysicsContraptionRaycastOptions {
+  /** Player input only. Physical support and external queries use the live body. */
+  readonly displayPose?: boolean;
   /**
    * Traverse blocks without a collision response (leaves, fragile plants)
    * instead of hitting them. Interaction rays use this so foliage between the

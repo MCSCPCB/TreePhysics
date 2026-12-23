@@ -14,7 +14,7 @@
             400.0
           ],
           "client_sync": true,
-          "default": "0"
+          "default": "360"
         },
         "treephysics:yaw": {
           "type": "float",
@@ -23,7 +23,7 @@
             400.0
           ],
           "client_sync": true,
-          "default": "0"
+          "default": "360"
         },
         "treephysics:roll": {
           "type": "float",
@@ -32,7 +32,7 @@
             400.0
           ],
           "client_sync": true,
-          "default": "0"
+          "default": "360"
         },
         "treephysics:block_preview": {
           "type": "bool",

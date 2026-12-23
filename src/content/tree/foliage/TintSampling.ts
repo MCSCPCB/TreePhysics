@@ -12,8 +12,12 @@ import {
   climateToColormapUv
 } from "@src/render/foliage/TintCodec";
 
-const FIXED_CHERRY_GROVE_PALETTE_U = 8 / FOLIAGE_TINT_COORDINATE_STEPS;
-const FIXED_PALE_GARDEN_PALETTE_U = 23 / FOLIAGE_TINT_COORDINATE_STEPS;
+// Keep the two original U coordinates stable for saved contraptions.
+const FIXED_PALETTE_U = {
+  cherry_grove: 8 / FOLIAGE_TINT_COORDINATE_STEPS,
+  dappled_forest: 16 / FOLIAGE_TINT_COORDINATE_STEPS,
+  pale_garden: 23 / FOLIAGE_TINT_COORDINATE_STEPS
+};
 const FIXED_PALETTE_V = 16 / FOLIAGE_TINT_COORDINATE_STEPS;
 
 // Leaf blocks whose color follows the biome colormap, plus vine. Cherry,
@@ -41,7 +45,7 @@ interface FoliageSample {
   v: number;
 }
 
-type FixedFoliagePalette = "cherry_grove" | "pale_garden";
+type FixedFoliagePalette = keyof typeof FIXED_PALETTE_U;
 
 interface FoliageColorSource {
   kind: number;
@@ -165,6 +169,7 @@ function biomeColormapKind(typeId: string): number {
 
 function biomeFixedPalette(typeId: string): FixedFoliagePalette | undefined {
   if (typeId === "minecraft:cherry_grove") return "cherry_grove";
+  if (typeId === "minecraft:dappled_forest") return "dappled_forest";
   if (typeId === "minecraft:pale_garden") return "pale_garden";
   return undefined;
 }
@@ -197,7 +202,7 @@ function foliageColorSourceKey(source: FoliageColorSource): string {
 
 function fixedPaletteUv(palette: FixedFoliagePalette): { u: number; v: number } {
   return {
-    u: palette === "pale_garden" ? FIXED_PALE_GARDEN_PALETTE_U : FIXED_CHERRY_GROVE_PALETTE_U,
+    u: FIXED_PALETTE_U[palette],
     v: FIXED_PALETTE_V
   };
 }

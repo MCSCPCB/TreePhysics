@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Body, Box, ContactMaterial, Material, NaiveBroadphase, Narrowphase,
   Quaternion, SAPBroadphase, Sphere, Vec3, World } from "cannon-es";
-import { AabbSAPBroadphase, BoxNarrowphase } from "./load.mjs";
+import { AabbSAPBroadphase, BoxNarrowphase, ContactSolver } from "./load.mjs";
 
 function random(seed = 0x5137abcd) {
   return () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 2 ** 32; };
@@ -160,5 +160,61 @@ test("full 20 Hz and 60 Hz worlds retain falling, rolling, stacking and sleep be
         assert.ok(b.bodies[i].position.y > -.1);
       }
     }
+  }
+});
+
+test("a sparse sweep skips inactive pairs and sees a wake without a sort", () => {
+  const world = new World();
+  for (let i=0;i<64;i++) {
+    const b = new Body({mass:1, shape:new Box(new Vec3(.5,.5,.5))});
+    world.addBody(b);
+    b.sleep();
+  }
+  const sap = new AabbSAPBroadphase(world);
+  sap.useBoundingBoxes = true;
+  let checks = 0;
+  const need = sap.needBroadphaseCollision;
+  sap.needBroadphaseCollision = function(a,b) { checks++; return need.call(this,a,b); };
+  for (const active of [null,15,63,0]) {
+    checks = 0;
+    if (active !== null) world.bodies[active].wakeUp();
+    const a=[],b=[];
+    sap.collisionPairs(world,a,b);
+    assert.equal(checks,active===null?0:63);
+    assert.equal(a.length,checks);
+    if (active !== null) world.bodies[active].sleep();
+  }
+});
+
+test("compress only complete support patches, retain raw contacts, and discard stale impulses", () => {
+  for (const mixed of [false,true]) {
+    const solver = new ContactSolver();
+    const world = new World({solver,gravity:new Vec3(0,-11,0)});
+    world.narrowphase = new BoxNarrowphase(world,1/256);
+    const floor = new Body({shape:new Box(new Vec3(7,.5,7)),position:new Vec3(0,-.5,0)});
+    const body = new Body({mass:6,position:new Vec3(0,.497,0)});
+    for (let j=0;j<6;j++) {
+      const box = new Box(new Vec3(.5,.5,.5));
+      if (mixed && j===3) box.material = new Material({friction:.1});
+      body.addShape(box,new Vec3(j-2.5,0,0));
+    }
+    world.addBody(floor); world.addBody(body);
+    world.step(1/20);
+    assert.equal(world.contacts.length,24);
+    assert.equal(solver.reduced,mixed?0:20);
+    assert.equal(solver.reused,0);
+    world.step(1/20);
+    assert.ok(solver.reused>0 && solver.reused<=(mixed?24:4));
+    solver.invalidate(body);
+    world.step(1/20);
+    assert.equal(solver.reused,0);
+    world.step(1/20);
+    assert.ok(solver.reused>0);
+    world.step(1/60);
+    assert.equal(solver.reused,0);
+    world.removeBody(floor);
+    world.step(1/60);
+    assert.equal(solver.reused,0);
+    assert.ok(body.velocity.y<0);
   }
 });

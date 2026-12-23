@@ -47,7 +47,7 @@
           "type": "int",
           "range": [
             0,
-            2097151
+            4194303
           ],
           "client_sync": true,
           "default": 0

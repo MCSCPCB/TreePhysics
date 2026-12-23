@@ -62,6 +62,7 @@ export interface ContraptionRenderBody {
 export interface ContraptionRenderer {
   readonly supportsBlockAddition: boolean;
   readonly initialPoseDeferred: boolean;
+  readonly hasPendingVisualRiders: boolean;
   /** Rotation values most recently published to the visual entities. */
   readonly visualRotation: Readonly<Vector3>;
   readonly visualAnchorLocal: Vector3;
@@ -74,6 +75,7 @@ export interface ContraptionRenderer {
   hasIntactEntities(): boolean;
   releaseInitialPose(): void;
   setAttachmentBlockVisualState(blockKey: string, state: number): boolean;
+  setLogBlockVisualState(blockKey: string, state: number, itemTypeId: string): boolean;
   setCubeBlockOpenState(blockKey: string, open: boolean): boolean;
   attachAuxiliaryRider(entity: Entity): boolean;
   attachPersistentRider(entity: Entity): boolean;
@@ -83,7 +85,7 @@ export interface ContraptionRenderer {
   removeEmptyPersistentRiderCarriers(): void;
   remove(): void;
   removeBlocks(blockKeys: ReadonlySet<string>): void;
-  rebaseVisualAnchor(blocks: readonly PhysicsContraptionBlock[]): void;
+  rebaseVisualAnchor(blocks: readonly PhysicsContraptionBlock[], canCompensatePosition?: boolean): boolean;
   sync(force?: boolean): number;
 }
 
@@ -132,7 +134,9 @@ export function tryCreateFragmentRenderer(
   foliageTint?: PhysicsContraptionFoliageTint,
   onEntityRemoved?: (entityId: string) => void,
   visualAnchor: Vector3 = selectContraptionVisualAnchor(blocks),
-  onEntityAdded?: (entityId: string) => void
+  onEntityAdded?: (entityId: string) => void,
+  tags?: readonly string[],
+  source?: ContraptionRenderer
 ): ContraptionRenderer | undefined {
   const fragments = packFragments(blocks);
   if (!fragments) return undefined;
@@ -143,6 +147,8 @@ export function tryCreateFragmentRenderer(
     foliageTint ?? DEFAULT_CONTRAPTION_FOLIAGE_TINT,
     onEntityRemoved,
     visualAnchor,
-    onEntityAdded
+    onEntityAdded,
+    tags,
+    source instanceof FragmentRenderer ? source : undefined
   );
 }

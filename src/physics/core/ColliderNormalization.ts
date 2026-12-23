@@ -58,6 +58,7 @@ export type NormalizedPrimitiveCollider =
   | NormalizedConvexCollider;
 
 export interface NormalizedColliderShape {
+  readonly blockMaterialTypeId?: string;
   readonly centroid: Vector3;
   readonly collisionTag?: PhysicsCollisionTag;
   readonly collisionResponse?: boolean;
@@ -144,6 +145,7 @@ function normalizeCompoundChild(
     childLocation
   );
   return {
+    blockMaterialTypeId: child.blockMaterialTypeId,
     centroid,
     collisionTag: child.collisionTag,
     collisionResponse: child.collisionResponse !== false,
@@ -515,6 +517,7 @@ export function normalizeHalfExtent(value: number): number {
 
 export function normalizedColliderShapeSignature(shape: NormalizedColliderShape): string {
   return JSON.stringify({
+    blockMaterialTypeId: shape.blockMaterialTypeId,
     collisionResponse: shape.collisionResponse !== false,
     collisionTag: shape.collisionTag,
     location: shape.location,

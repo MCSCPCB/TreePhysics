@@ -7,6 +7,9 @@
   "treephysics:natural_tree_root": {
     "sound": "gravel"
   },
+  "treephysics:interaction_placement_carrier": {
+    "sound": "empty"
+  },
   "treephysics:interaction_target": {
     "sound": "empty"
   }

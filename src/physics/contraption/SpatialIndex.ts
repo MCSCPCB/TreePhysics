@@ -7,6 +7,7 @@ const AXES = ["x", "y", "z"] as const;
 
 interface IndexedContraption {
   readonly id: number;
+  readonly raycastBounds?: PhysicsBodyAabb;
   readonly isValid: boolean;
   readonly body: {
     getAabb(): PhysicsBodyAabb;
@@ -32,7 +33,7 @@ export class ContraptionSpatialIndex<T extends IndexedContraption> {
   readonly #memberships = new Map<number, SpatialMembership<T>>();
 
   update(contraption: T): void {
-    const bounds = toSpatialCellBounds(contraption.body.getAabb());
+    const bounds = toSpatialCellBounds(contraption.raycastBounds ?? contraption.body.getAabb());
     const previous = this.#memberships.get(contraption.id);
     if (previous && cellBoundsEqual(previous.bounds, bounds)) return;
     if (previous) this.#removeFromCells(previous.contraption, previous.bounds);
@@ -83,7 +84,7 @@ export class ContraptionSpatialIndex<T extends IndexedContraption> {
     return [...candidates]
       .filter(contraption => {
         if (!contraption.isValid) return false;
-        const bounds = contraption.body.getAabb();
+        const bounds = contraption.raycastBounds ?? contraption.body.getAabb();
         return rayIntersectsAabb(
           origin,
           ray,

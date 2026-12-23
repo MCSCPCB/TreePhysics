@@ -66,7 +66,8 @@ export class MiningProgress {
     // -1 marks fresh or inactivity-reset progress so its first crack stage
     // always reports stageChanged.
     const previousStage = previous === state ? progressStage(state.progress) : -1;
-    state.progress += contributionTicks / normalizedTargetTicks;
+    // A zero-hardness block finishes even on the initial (zero elapsed time) touch.
+    state.progress += normalizedTargetTicks === 0 ? 1 : contributionTicks / normalizedTargetTicks;
     state.lastProgressTick = currentTick;
     if (state.progress >= 1 - COMPLETION_EPSILON) {
       this.#progress.delete(key);
@@ -105,8 +106,8 @@ export class MiningProgress {
 }
 
 function normalizeTargetBreakTicks(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RangeError("Tree-edit target break ticks must be a positive finite number.");
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError("Tree-edit target break ticks must be a non-negative finite number.");
   }
   return value;
 }

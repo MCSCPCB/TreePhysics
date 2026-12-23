@@ -68,6 +68,7 @@ import {
   resolveCandleShape,
   resolveChorusPlantBoxes,
   resolveCocoaBoxes,
+  resolveShelfMushroomBoxes,
   resolveComposterBoxes,
   resolveDoorBoxes,
   resolveEndPortalFrameShape,
@@ -199,6 +200,7 @@ export function getVanillaCollisionResolutionPlan(
     || typeName === "sea_pickle"
     || typeName === "pointed_dripstone"
     || typeName === "cocoa"
+    || typeName === "shelf_mushroom"
     || typeName === "big_dripleaf"
     || isPistonBlock(typeName)
     || typeName === "piston_head"
@@ -291,6 +293,7 @@ function getResolutionEvidence(
 ): VanillaCollisionEvidenceSource {
   if (source === "sable-static") return "sable";
   if (source === "bedrock-generated") return "bedrock";
+  if (typeName === "shelf_mushroom" && source === "manual-state") return "bedrock";
   if (
     SABLE_COLLISION_BLOCK_RECORDS[typeName]
     && (
@@ -504,6 +507,10 @@ export function resolveBlockCollisionShape(
 
   if (typeName === "cocoa") {
     return partialShape(resolveCocoaBoxes(block));
+  }
+
+  if (typeName === "shelf_mushroom") {
+    return partialShape(resolveShelfMushroomBoxes(block));
   }
 
   if (typeName === "bamboo") {

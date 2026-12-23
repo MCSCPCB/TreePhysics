@@ -30,8 +30,19 @@ const STORAGE_DETACH_TIMEOUT_TICKS = 20;
 const CHEST_CLOSE_SOUND_DELAY_TICKS = 1;
 
 export interface ContraptionChestStorageBinding {
+  /** Recovery evidence if interrupted between manifest and native owner writes. */
+  readonly previousOwnerId?: string;
+  /** Older possible native owners while a previous transfer is still unconfirmed. */
+  readonly earlierOwnerIds?: readonly string[];
   readonly localLocation: Vector3;
   readonly storageId: string;
+}
+
+/** A missing native inventory is transient, unlike a conflicting binding. */
+class ChestSettlementPendingError extends Error {
+  constructor(message: string, readonly completed: ReadonlySet<string>) {
+    super(message);
+  }
 }
 
 export interface ContraptionChestStorageReplacement {
@@ -49,10 +60,13 @@ interface ChestStorageRecord {
   lastLocation?: Vector3;
   localLocation: Vector3;
   ownerId: string;
+  unconfirmedOwners?: readonly string[];
   pendingAttachTick: number | undefined;
+  removedAt?: { dimensionId: string; location: Vector3 };
   readonly previewers: Set<string>;
   readonly storageId: string;
   readonly viewers: Set<string>;
+  soundVersion?: number;
 }
 
 /**
@@ -75,7 +89,17 @@ export class ContraptionContainerInteractionController {
     ownerId: string,
     binding: ContraptionChestStorageBinding
   ) => void;
+  #nativeGuard?: (player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock) => boolean;
+  readonly #viewerPlayers = new Map<string, Player>();
+  readonly #partialSettlements = new Map<string, Set<string>>();
   #bindingRegistrationComplete = false;
+  #canDropOrphan?: (owner: string) => boolean;
+
+  setNativeInteractionGuard(guard: (
+    player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock
+  ) => boolean): void {
+    this.#nativeGuard = guard;
+  }
   #started = false;
 
   setNativeDeathHandler(
@@ -93,15 +117,11 @@ export class ContraptionContainerInteractionController {
     world.beforeEvents.playerInteractWithEntity.subscribe(event => {
       if (event.target.typeId !== CHEST_ENTITY_TYPE_ID) return;
       const record = this.#recordForEntity(event.target);
-      if (record?.contraption?.isValid && record.active) return;
-      event.cancel = true;
-      // A registered but inactive record is a benign race between deactivation
-      // and player input; only a truly unregistered entity indicates a leak.
-      if (!record) {
-        system.run(() => {
-          throw new Error(`Unbound chest storage entity ${event.target.id} was interacted with.`);
-        });
-      }
+      const contraption = record?.contraption;
+      const block = record && contraption?.isValid && record.active
+        ? contraption.getBlockAtLocalLocation(record.localLocation) : undefined;
+      if (!block || !contraption || record?.entity?.id !== event.target.id
+        || !this.#nativeGuard?.(event.player, contraption, block)) event.cancel = true;
     });
     world.afterEvents.entityContainerOpened.subscribe(event => {
       if (event.entity.typeId !== CHEST_ENTITY_TYPE_ID) return;
@@ -112,7 +132,12 @@ export class ContraptionContainerInteractionController {
     world.afterEvents.entityContainerClosed.subscribe(event => {
       if (event.entity.typeId !== CHEST_ENTITY_TYPE_ID) return;
       const player = event.closeSource.entity;
-      if (player?.typeId !== "minecraft:player") return;
+      if (player?.typeId !== "minecraft:player") {
+        // A source-less close cannot identify one viewer among several.
+        const record = this.#recordForEntity(event.entity);
+        if (record?.viewers.size === 1) this.#releaseViewer([...record.viewers][0], record.storageId);
+        return;
+      }
       this.#closeContainer(player.id, event.entity);
     });
     world.afterEvents.entityDie.subscribe(event => {
@@ -195,6 +220,16 @@ export class ContraptionContainerInteractionController {
         continue;
       }
       const location = activeStorageLocation(record.contraption, record.localLocation);
+      for (const id of record.viewers) {
+        const player = this.#viewerPlayers.get(id);
+        // Native UI owns the actual close. Reconcile animation state if the
+        // engine omits its close source on death, teleport or distance close.
+        if (!player?.isValid || player.dimension.id !== record.entity.dimension.id
+          || squaredDistance(player.getHeadLocation(), location) > 8 * 8) {
+          this.#releaseViewer(id, record.storageId);
+        }
+      }
+      if (!record.active) continue;
       if (record.lastLocation && squaredDistance(record.lastLocation, location) <= POSITION_EPSILON_SQUARED) {
         continue;
       }
@@ -215,10 +250,6 @@ export class ContraptionContainerInteractionController {
     const identity = readStorageIdentity(entity);
     let record = this.#recordByStorageId.get(identity.storageId);
     if (!record) {
-      if (this.#bindingRegistrationComplete) {
-        entity.remove();
-        return;
-      }
       record = {
         active: false,
         attached: false,
@@ -233,13 +264,22 @@ export class ContraptionContainerInteractionController {
       };
       this.#recordByStorageId.set(record.storageId, record);
     } else {
-      assertStorageIdentity(record, identity);
       if (record.entity?.isValid && record.entity.id !== entity.id) {
         throw new Error(`Storage ID ${record.storageId} is owned by multiple loaded entities.`);
       }
+      if (record.claimed && record.ownerId !== identity.ownerId && record.unconfirmedOwners?.includes(identity.ownerId)
+        && record.storageId === entity.id && sameLocation(record.localLocation, identity.localLocation)) {
+        entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, record.ownerId);
+      } else assertStorageIdentity(record, identity);
+      record.unconfirmedOwners = undefined;
       record.entity = entity;
     }
     this.#storageIdByEntityId.set(entity.id, record.storageId);
+    if (record.removedAt) {
+      this.#finishRemovedStorage(record);
+      return;
+    }
+    if (!record.claimed && this.#bindingRegistrationComplete) this.#checkOrphan(record);
     if (record.contraption?.isValid && !record.active) this.#queueAttach(record);
   }
 
@@ -256,6 +296,10 @@ export class ContraptionContainerInteractionController {
     if (!record || record.entity?.id !== entityId) return;
     const contraption = record.contraption;
     if (contraption?.isValid) contraption.detachPersistentEntity(record.entity);
+    if (diedNatively && record.removedAt) {
+      this.#removeRecordIndexes(record);
+      return;
+    }
     if (diedNatively) {
       this.#invalidateRuntimeReferences(record);
       const handler = this.#nativeDeathHandler;
@@ -278,21 +322,32 @@ export class ContraptionContainerInteractionController {
   }
 
   registerSavedBindings(ownerId: string, bindings: readonly ContraptionChestStorageBinding[]): void {
-    if (this.#bindingRegistrationComplete) {
-      throw new Error("Saved chest storage bindings were registered after reconciliation completed.");
-    }
     for (const binding of bindings) this.#claimBinding(ownerId, binding);
   }
 
-  /** Remove every loaded storage entity not claimed by persisted contraption data. */
-  completeSavedBindingRegistration(): void {
-    if (this.#bindingRegistrationComplete) return;
+  completeSavedBindingRegistration(canDropOrphan: (owner: string) => boolean): void {
+    this.#canDropOrphan = canDropOrphan;
     this.#bindingRegistrationComplete = true;
-    for (const record of [...this.#recordByStorageId.values()]) {
-      if (record.claimed) continue;
-      this.#removeRecordIndexes(record);
-      if (record.entity?.isValid) record.entity.remove();
+    this.recheckOrphans();
+  }
+
+  recheckOrphans(): void {
+    for (const record of this.#recordByStorageId.values()) {
+      if (!record.claimed) this.#checkOrphan(record);
     }
+  }
+
+  #checkOrphan(record: ChestStorageRecord): void {
+    const entity = record.entity;
+    if (!entity?.isValid || !this.#canDropOrphan?.(record.ownerId)) return;
+    system.runTimeout(() => {
+      if (record.claimed || record.entity !== entity || !entity.isValid
+        || this.#recordByStorageId.get(record.storageId) !== record
+        || !this.#canDropOrphan?.(record.ownerId)) return;
+      assertStorageIdentity(record, readStorageIdentity(entity));
+      entity.triggerEvent(ACTIVE_EVENT);
+      if (!this.#killStorage(record, entity)) this.#checkOrphan(record);
+    }, STORAGE_DETACH_TIMEOUT_TICKS);
   }
 
   bindContraption(
@@ -393,6 +448,16 @@ export class ContraptionContainerInteractionController {
     this.#removeUnusedStorageCarrier(contraption);
   }
 
+  /** Stage recovery evidence without changing the parent before the manifest commits. */
+  prepareReplacementBinding(
+    ownerId: string, binding: ContraptionChestStorageBinding
+  ): ContraptionChestStorageBinding {
+    const record = this.#requiredRecord(binding.storageId);
+    assertStorageIdentity(record, { ...binding, ownerId });
+    const earlier = record.unconfirmedOwners?.filter(id => id !== ownerId);
+    return { ...binding, previousOwnerId: ownerId, earlierOwnerIds: earlier?.length ? earlier : undefined };
+  }
+
   replaceContraptionStorages(
     sourceOwnerId: string,
     sourceContraption: PhysicsContraption,
@@ -401,23 +466,33 @@ export class ContraptionContainerInteractionController {
     const assigned = new Set<string>();
     for (const replacement of replacements) {
       for (const binding of replacement.bindings) {
-        if (!assigned.add(binding.storageId)) {
+        if (assigned.has(binding.storageId)) {
           throw new Error(`Storage ${binding.storageId} was assigned to multiple replacement assemblies.`);
         }
+        assigned.add(binding.storageId);
         const record = this.#requiredRecord(binding.storageId);
         if (record.ownerId !== sourceOwnerId || record.contraption !== sourceContraption) {
           throw new Error(`Storage ${binding.storageId} is not owned by the replaced contraption.`);
         }
+      }
+    }
+    for (const replacement of replacements) {
+      for (const binding of replacement.bindings) {
+        const record = this.#requiredRecord(binding.storageId);
         if (record.entity?.isValid) sourceContraption.detachPersistentEntity(record.entity);
         this.#storageIdByContraptionBlock.delete(
           contraptionBlockKey(sourceContraption.id, record.localLocation)
         );
+        // No native write took place while unloaded. Keep the last possible
+        // native owners, not every intermediate logical owner of a long split.
+        record.unconfirmedOwners ??= [sourceOwnerId];
         record.ownerId = replacement.ownerId;
         record.localLocation = { ...binding.localLocation };
         this.#setRecordContraption(record, replacement.contraption);
         record.attached = false;
         if (record.entity?.isValid) {
           record.entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, replacement.ownerId);
+          record.unconfirmedOwners = undefined;
           record.entity.setDynamicProperty(STORAGE_LOCATION_PROPERTY, { ...binding.localLocation });
         }
         this.#storageIdByContraptionBlock.set(
@@ -439,7 +514,9 @@ export class ContraptionContainerInteractionController {
     }
   }
 
-  settleStorages(
+  /** An edit already committed its new topology. A late native inventory must
+   * not interrupt retirement of the source body or occupy a reused cell. */
+  settleRemovedStorages(
     ownerId: string,
     bindings: readonly ContraptionChestStorageBinding[],
     dimension: Dimension,
@@ -448,29 +525,102 @@ export class ContraptionContainerInteractionController {
     for (const binding of bindings) {
       const record = this.#requiredRecord(binding.storageId);
       if (record.ownerId !== ownerId || !sameLocation(record.localLocation, binding.localLocation)) {
+        throw new Error(`Storage ${binding.storageId} does not match edit owner ${ownerId}.`);
+      }
+      record.removedAt = {
+        dimensionId: dimension.id,
+        location: storageLocationFromCellCenter(resolveLocation(record.localLocation))
+      };
+      const source = record.contraption;
+      record.pendingAttachTick = undefined;
+      this.#invalidateRuntimeReferences(record);
+      if (source) {
+        this.#storageIdByContraptionBlock.delete(contraptionBlockKey(source.id, record.localLocation));
+        if (source.isValid && record.entity?.isValid) source.detachPersistentEntity(record.entity);
+        this.#setRecordContraption(record, undefined);
+        this.#removeUnusedStorageCarrier(source);
+      }
+      this.#finishRemovedStorage(record);
+    }
+  }
+
+  #finishRemovedStorage(record: ChestStorageRecord): void {
+    const entity = record.entity;
+    const target = record.removedAt;
+    if (!target || !entity?.isValid || entity.dimension.id !== target.dimensionId
+      || this.#recordByStorageId.get(record.storageId) !== record) return;
+    try {
+      entity.triggerEvent(ACTIVE_EVENT);
+      entity.teleport(target.location);
+      if (this.#killStorage(record, entity)) return;
+    } catch {
+      // The actor can unload between the validity check and the native call.
+    }
+    system.runTimeout(() => this.#finishRemovedStorage(record), STORAGE_DETACH_TIMEOUT_TICKS);
+  }
+
+  #killStorage(record: ChestStorageRecord, entity: Entity): boolean {
+    this.#settlingEntityIds.add(entity.id);
+    let killed = false;
+    try { killed = entity.kill(); } finally {
+      if (!killed) this.#settlingEntityIds.delete(entity.id);
+    }
+    if (!killed) return false;
+    this.#removeRecordIndexes(record);
+    system.run(() => {
+      if (entity.isValid) entity.remove();
+    });
+    return true;
+  }
+
+  isSettlementPending(error: unknown): error is ChestSettlementPendingError {
+    return error instanceof ChestSettlementPendingError;
+  }
+
+  settleStorages(
+    ownerId: string,
+    bindings: readonly ContraptionChestStorageBinding[],
+    dimension: Dimension,
+    resolveLocation: (localLocation: Vector3) => Vector3
+  ): void {
+    const completed = this.#partialSettlements.get(ownerId) ?? new Set<string>();
+    const pending = new Map<ChestStorageRecord, Entity>();
+    for (const binding of bindings) {
+      if (completed.has(binding.storageId)) continue;
+      const record = this.#requiredRecord(binding.storageId);
+      if (record.ownerId !== ownerId || !sameLocation(record.localLocation, binding.localLocation)) {
         throw new Error(`Storage ${binding.storageId} does not match settlement owner ${ownerId}.`);
       }
       const entity = record.entity;
       if (!entity?.isValid || entity.dimension.id !== dimension.id) {
-        throw new Error(`Storage ${binding.storageId} is unavailable for contraption settlement.`);
+        throw new ChestSettlementPendingError(
+          `Storage ${binding.storageId} is unavailable for contraption settlement.`, completed
+        );
       }
-      this.#invalidateRuntimeReferences(record);
-      if (record.contraption?.isValid) record.contraption.detachPersistentEntity(entity);
-      entity.triggerEvent(ACTIVE_EVENT);
-      entity.teleport(storageLocationFromCellCenter(resolveLocation(binding.localLocation)));
-      this.#settlingEntityIds.add(entity.id);
-      if (!entity.kill()) {
-        this.#settlingEntityIds.delete(entity.id);
-        throw new Error(`Storage ${binding.storageId} could not complete native inventory settlement.`);
+      pending.set(record, entity);
+    }
+    for (const [record, entity] of pending) {
+      let killed = false;
+      try {
+        this.#invalidateRuntimeReferences(record);
+        if (record.contraption?.isValid) record.contraption.detachPersistentEntity(entity);
+        entity.triggerEvent(ACTIVE_EVENT);
+        entity.teleport(storageLocationFromCellCenter(resolveLocation(record.localLocation)));
+        killed = this.#killStorage(record, entity);
+      } catch (error) {
+        // The entity may unload after preflight. Do not mask unrelated failures.
+        if (entity.isValid) throw error;
       }
-      // Native death owns the inventory drop. Remove any surviving entity on
-      // the next tick if the death event did not already close its lifecycle.
-      system.run(() => {
-        if (entity.isValid) entity.remove();
-      });
-      this.#removeRecordIndexes(record);
+      if (!killed) {
+        throw new ChestSettlementPendingError(
+          `Storage ${record.storageId} could not complete native inventory settlement.`, completed
+        );
+      }
+      completed.add(record.storageId);
+      this.#partialSettlements.set(ownerId, completed);
       this.#removeUnusedStorageCarrier(record.contraption);
     }
+    this.#partialSettlements.delete(ownerId);
   }
 
   #claimBinding(ownerId: string, binding: ContraptionChestStorageBinding): ChestStorageRecord {
@@ -480,6 +630,11 @@ export class ContraptionContainerInteractionController {
         active: false,
         attached: false,
         claimed: true,
+        // On reload the native write may have happened either side of the
+        // interruption. Until the actor arrives even the indexed owner is a
+        // possible native owner for the next transfer.
+        unconfirmedOwners: binding.previousOwnerId === undefined
+          ? undefined : [ownerId, binding.previousOwnerId, ...(binding.earlierOwnerIds ?? [])],
         localLocation: { ...binding.localLocation },
         ownerId,
         pendingAttachTick: undefined,
@@ -489,6 +644,12 @@ export class ContraptionContainerInteractionController {
       };
       this.#recordByStorageId.set(binding.storageId, record);
       return record;
+    }
+    if (!record.claimed && record.entity?.isValid && record.entity.id === binding.storageId
+      && (binding.previousOwnerId === record.ownerId || binding.earlierOwnerIds?.includes(record.ownerId))
+      && sameLocation(record.localLocation, binding.localLocation)) {
+      record.entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, ownerId);
+      record.ownerId = ownerId;
     }
     assertStorageIdentity(record, {
       localLocation: binding.localLocation,
@@ -507,6 +668,7 @@ export class ContraptionContainerInteractionController {
   }
 
   #recordForEntity(entity: Entity): ChestStorageRecord | undefined {
+    if (!entity.isValid) return undefined;
     const storageId = this.#storageIdByEntityId.get(entity.id)
       ?? entity.getDynamicProperty(STORAGE_ID_PROPERTY);
     return typeof storageId === "string" ? this.#recordByStorageId.get(storageId) : undefined;
@@ -603,6 +765,7 @@ export class ContraptionContainerInteractionController {
   #releaseViewer(playerId: string, storageId: string): void {
     if (this.#viewerStorageByPlayer.get(playerId) === storageId) {
       this.#viewerStorageByPlayer.delete(playerId);
+      this.#viewerPlayers.delete(playerId);
     }
     const record = this.#recordByStorageId.get(storageId);
     if (!record || !record.viewers.delete(playerId)) return;
@@ -613,12 +776,13 @@ export class ContraptionContainerInteractionController {
   #openContainer(player: Player, entity: Entity): void {
     const record = this.#recordForEntity(entity);
     if (!record?.contraption?.isValid || !record.active) {
-      throw new Error(`Container opened for invalid storage entity ${entity.id}.`);
+      return;
     }
     const previous = this.#viewerStorageByPlayer.get(player.id);
     if (previous && previous !== record.storageId) this.#releaseViewer(player.id, previous);
     if (record.viewers.size === 0) this.#setOpen(record, true);
     record.viewers.add(player.id);
+    this.#viewerPlayers.set(player.id, player);
     this.#viewerStorageByPlayer.set(player.id, record.storageId);
   }
 
@@ -634,6 +798,7 @@ export class ContraptionContainerInteractionController {
     if (!contraption.setCubeBlockOpenState(record.localLocation, open)) {
       throw new Error(`Could not set chest ${record.storageId} open state to ${open}.`);
     }
+    const version = record.soundVersion = (record.soundVersion ?? 0) + 1;
     const dimension = contraption.body.dimension.dimension;
     const location = contraption.body.localPointToWorld(record.localLocation);
     if (open) {
@@ -641,7 +806,10 @@ export class ContraptionContainerInteractionController {
       return;
     }
     system.runTimeout(() => {
-      dimension.playSound("random.chestclosed", location, { pitch: 1, volume: 0.5 });
+      const current = record.contraption;
+      if (!current?.isValid || record.soundVersion !== version || record.viewers.size) return;
+      current.body.dimension.dimension.playSound("random.chestclosed",
+        current.body.localPointToWorld(record.localLocation), { pitch: 1, volume: 0.5 });
     }, CHEST_CLOSE_SOUND_DELAY_TICKS);
   }
 
@@ -658,6 +826,7 @@ export class ContraptionContainerInteractionController {
     for (const playerId of record.viewers) {
       if (this.#viewerStorageByPlayer.get(playerId) === record.storageId) {
         this.#viewerStorageByPlayer.delete(playerId);
+        this.#viewerPlayers.delete(playerId);
       }
     }
     const wasOpen = record.viewers.size > 0;
@@ -754,7 +923,7 @@ function assertStorageIdentity(
 }
 
 function activeStorageLocation(contraption: PhysicsContraption, localLocation: Vector3): Vector3 {
-  return storageLocationFromCellCenter(contraption.body.localPointToWorld(localLocation));
+  return storageLocationFromCellCenter(contraption.displayPoint(localLocation));
 }
 
 function storageLocationFromCellCenter(center: Vector3): Vector3 {

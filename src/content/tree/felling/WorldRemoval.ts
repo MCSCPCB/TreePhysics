@@ -1,5 +1,6 @@
 import { BlockPermutation, type Block, type Dimension, type Vector3 } from "@minecraft/server";
 import type { CapturedTreeBlock } from "@src/content/tree/block/Blocks";
+import { captureNest, discardNest, restoreNest } from "../contraption/Nest";
 import { blockKey } from "@src/utils/BlockKey";
 
 interface PreparedTreeBlock {
@@ -9,6 +10,8 @@ interface PreparedTreeBlock {
 
 export interface PreparedTreeWorldRemoval {
   readonly snapshots: readonly CapturedTreeBlock[];
+  captureNests(): void;
+  cancel(): void;
   commit(): void;
 }
 
@@ -34,9 +37,23 @@ export function prepareTreeWorldRemoval(
     );
   }
 
+  let committed = false;
   return {
+    captureNests() {
+      for (const { block, snapshot } of prepared) {
+        if (snapshot.typeId !== "minecraft:bee_nest") continue;
+        snapshot.states = block.permutation.getAllStates();
+        captureNest(dimension, snapshot);
+      }
+    },
+    cancel() {
+      if (!committed) for (const { snapshot } of prepared) discardNest(snapshot);
+    },
     snapshots: prepared.map(entry => entry.snapshot),
-    commit: () => commitTreeWorldRemoval(dimension, prepared, onWorldBlocksChanged)
+    commit() {
+      commitTreeWorldRemoval(dimension, prepared, onWorldBlocksChanged);
+      committed = true;
+    }
   };
 }
 
@@ -96,6 +113,8 @@ function restoreRemovedBlocks(
   for (const snapshot of snapshots) {
     const block = dimension.getBlock(snapshot.location);
     if (!block) continue;
-    block.setPermutation(BlockPermutation.resolve(snapshot.typeId, { ...snapshot.states }));
+    if (!restoreNest(dimension, snapshot)) {
+      block.setPermutation(BlockPermutation.resolve(snapshot.typeId, { ...snapshot.states }));
+    }
   }
 }

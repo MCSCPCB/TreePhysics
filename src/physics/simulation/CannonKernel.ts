@@ -4,8 +4,8 @@ import {
   Box,
   type ContactEquation,
   ContactMaterial,
-  GSSolver,
   Material,
+  Mat3,
   type Quaternion,
   type Shape,
   Vec3,
@@ -13,6 +13,12 @@ import {
 } from "cannon-es";
 import { AabbSAPBroadphase } from "@src/physics/simulation/AabbSAPBroadphase";
 import { BoxNarrowphase } from "@src/physics/simulation/BoxNarrowphase";
+import { ContactSolver } from "@src/physics/simulation/ContactSolver";
+import { SleepIslands } from "@src/physics/simulation/SleepIslands";
+import {
+  findOrientedBoxAabbContactNormal,
+  prepareOrientedBoxAabbSatAxes
+} from "@src/physics/collision/OrientedBoxAabbSat";
 import type {
   PhysicsBodyAabb,
   PhysicsBodyBuoyancyPoint,
@@ -43,6 +49,7 @@ import {
   mergeIntegerBounds,
   multiplyInvInertiaWorld,
   predictBodyRotation,
+  quaternionRotationMatrix,
   toCannonQuaternion,
   transformAxisAlignedBounds,
   type IntegerBounds
@@ -80,6 +87,7 @@ import {
   greedyBoxLayoutsEqual,
   isCoveredByAppliedShadowScans,
   isCoveredByWorldScans,
+  isWorldScanEmpty,
   scanSleepingEnvironment,
   scanWorldSolidBlocks,
   sortGreedyBoxes,
@@ -93,9 +101,11 @@ import {
   EMPTY_WORLD_MESH_CHUNKS,
   WORLD_MESH_CACHE_CHUNK_SIZE,
   addWorldMeshChunkRequest,
+  changedWorldMeshCells,
   getMissingWorldMeshScanClusters,
   getWorldMeshChunkRequests,
   scanWorldMeshChunk,
+  worldMeshChunkMask,
   worldMeshChunkOrigin,
   worldMeshChunkRegionSignature,
   worldMeshChunkRequest,
@@ -103,6 +113,7 @@ import {
   worldSensorBinCoordinate,
   worldSensorBinIndex,
   type CachedWorldMeshChunk,
+  type ChangedWorldMeshCell,
   type WorldMeshChunkRequest
 } from "@src/physics/world/MeshCache";
 import {
@@ -132,6 +143,7 @@ const DEFAULT_SLEEP_SPEED_LIMIT = 0.14;
 const DEFAULT_SLEEP_TIME_LIMIT_SECONDS = 1.1;
 const DEFAULT_CONTACT_STIFFNESS = 10_000_000;
 const DEFAULT_CONTACT_RELAXATION = 3;
+const BOX_CONTACT_SLOP = 1 / 256;
 const TRANSFORM_POSITION_WRITE_THRESHOLD = 1 / 1024;
 const TRANSFORM_ROTATION_WRITE_THRESHOLD_DEGREES = 0.05;
 const DEFAULT_VISUAL_ENTITY_TYPE_ID = "treephysics:block";
@@ -149,7 +161,9 @@ const SABLE_DEFAULT_UNIVERSAL_DRAG = 0.09;
 // Sable's dynamic level collider uses 0.525 before block friction multipliers.
 const SABLE_BASE_CONTACT_FRICTION = 0.525;
 const DEFAULT_WORLD_BLOCK_SCAN_MARGIN = 1;
+const SLEEP_CONTACT_MARGIN = 1 / 16;
 const DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN = 3;
+const MAX_FORWARD_SWEEP_MARGIN = 12;
 const WORLD_BLOCK_SLEEP_SUPPORT_SCAN_INTERVAL_TICKS = 10;
 const WORLD_BLOCK_SLEEP_ENVIRONMENT_SCAN_INTERVAL_TICKS = 20;
 const DEFAULT_FLUID_DENSITY = 1.05;
@@ -217,11 +231,15 @@ export function isCannonWorldMeshAuditCandidatePreferred(
   return candidate.scannedAgeTicks > current.scannedAgeTicks;
 }
 
+type TerrainScanShape = Pick<NormalizedColliderShape, "localBoundsMin" | "localBoundsMax">;
+type TerrainRegion = Pick<ScanBoundsCluster, "bounds" | "members">;
+
 interface CannonBodyRecord {
   buoyancyPoints: PhysicsBodyBuoyancyPoint[];
   buoyancyRelativeLocations: Vector3[];
   buoyancyVolume: number;
   collider: NormalizedBodyCollider;
+  terrainScanShapes: readonly TerrainScanShape[];
   colliderLocalCenter: Vector3;
   readonly dimension: Dimension;
   readonly entity?: Entity;
@@ -279,6 +297,7 @@ export class CannonKernelBody {
   readonly id: number;
   readonly name?: string;
   readonly #body: Body;
+  #tensor?: PhysicsInertiaTensor;
   readonly #runtime: CannonKernelRuntime;
 
   constructor(id: number, runtime: CannonKernelRuntime, body: Body, name?: string) {
@@ -410,6 +429,7 @@ export class CannonKernelBody {
   }
 
   getInertiaTensor(): PhysicsInertiaTensor {
+    if (this.#tensor) return { ...this.#tensor };
     return {
       m00: this.#body.inertia.x,
       m01: 0,
@@ -437,6 +457,11 @@ export class CannonKernelBody {
     return this.#runtime.getBodyLavaSubmersionRatio(this.id);
   }
 
+  getRenderQuaternion() {
+    const { x, y, z, w } = this.#body.quaternion;
+    return { x, y, z, w };
+  }
+
   getVisualRotation(reference?: Vector3): Vector3 {
     return quaternionToContinuousEulerDegreesYzx(this.#body.quaternion, reference);
   }
@@ -462,8 +487,9 @@ export class CannonKernelBody {
   setRotation(rotation: Vector3): void {
     if (!isFiniteVector3(rotation)) return;
     this.#body.quaternion.copy(toCannonQuaternion(rotation));
+    this.#body.updateInertiaWorld(true);
     this.#body.aabbNeedsUpdate = true;
-    this.wakeUp();
+    this.#runtime.wakeBody(this.id, true);
     this.writeTransform();
   }
 
@@ -572,7 +598,7 @@ export class CannonKernelBody {
     if (this.#body.type !== Body.DYNAMIC || !Number.isFinite(mass) || mass <= 0) return;
     this.#body.mass = mass;
     updateDynamicBodyMassProperties(this.#body);
-    this.wakeUp();
+    this.#runtime.wakeBody(this.id, true);
   }
 
   setBuoyancyPoints(points: readonly PhysicsBodyBuoyancyPoint[]): void {
@@ -612,12 +638,16 @@ export class CannonKernelBody {
     );
     this.#runtime.updateBodyShapeOffset(this.id);
     this.#body.aabbNeedsUpdate = true;
-    this.wakeUp();
+    this.#runtime.wakeBody(this.id, true);
     this.writeTransform();
   }
 
   setInertia(inertia: Vector3): void {
     if (this.#body.type !== Body.DYNAMIC) return;
+    if (this.#tensor) {
+      this.#tensor = undefined;
+      this.#body.updateInertiaWorld = Body.prototype.updateInertiaWorld;
+    }
     this.#body.inertia.set(
       Math.max(0, inertia.x),
       Math.max(0, inertia.y),
@@ -629,11 +659,34 @@ export class CannonKernelBody {
       inertia.z > 0 ? 1 / inertia.z : 0
     );
     this.#body.updateInertiaWorld(true);
-    this.wakeUp();
+    this.#runtime.wakeBody(this.id, true);
   }
 
   setInertiaTensor(inertia: PhysicsInertiaTensor): void {
-    this.setInertia({ x: inertia.m00, y: inertia.m11, z: inertia.m22 });
+    if (this.#body.type !== Body.DYNAMIC) return;
+    const { m00: a, m11: d, m22: f, m01: b, m02: c, m12: e } = inertia;
+    const A = d*f-e*e, B = c*e-b*f, C = b*e-c*d;
+    const D = a*f-c*c, E = b*c-a*e, F = a*d-b*b;
+    const det = a*A+b*B+c*C;
+    if (!(a > 0 && F > 0 && det > 0 && Number.isFinite(det))
+      || b !== inertia.m10 || c !== inertia.m20 || e !== inertia.m21) {
+      throw new RangeError("Expected a symmetric positive-definite inertia tensor.");
+    }
+    this.setInertia({ x: a, y: d, z: f });
+    if (b === 0 && c === 0 && e === 0) return;
+    this.#tensor = { ...inertia };
+    // Cannon calls this hook after integration and copies invInertiaWorld
+    // into the constraint solver. Override only this body's diagonal shortcut.
+    const inv = new Mat3([A,B,C,B,D,E,C,E,F].map(v => v / det));
+    const rotation = new Mat3(), transpose = new Mat3(), product = new Mat3();
+    this.#body.invInertia.set(A/det, D/det, F/det);
+    this.#body.updateInertiaWorld = function () {
+      rotation.setRotationFromQuaternion(this.quaternion);
+      rotation.transpose(transpose);
+      rotation.mmult(inv, product);
+      product.mmult(transpose, this.invInertiaWorld);
+    };
+    this.#body.updateInertiaWorld(true);
   }
 
   remove(): void {
@@ -641,7 +694,10 @@ export class CannonKernelBody {
   }
 
   teleport(location: Vector3, options?: PhysicsBodyTeleportOptions): void {
-    if (options?.rotation) this.#body.quaternion.copy(toCannonQuaternion(options.rotation));
+    if (options?.rotation) {
+      this.#body.quaternion.copy(toCannonQuaternion(options.rotation));
+      this.#body.updateInertiaWorld(true);
+    }
     const centerOfMass = this.#runtime.getBodyLocalCenterOfMass(this.id);
     const worldOffset = new Vec3(centerOfMass.x, centerOfMass.y, centerOfMass.z);
     this.#body.quaternion.vmult(worldOffset, worldOffset);
@@ -661,12 +717,12 @@ export class CannonKernelBody {
       );
     }
     this.#body.aabbNeedsUpdate = true;
-    this.wakeUp();
+    this.#runtime.wakeBody(this.id, true);
     this.writeTransform();
   }
 
   sleep(): void {
-    if (this.#body.type === Body.DYNAMIC) this.#body.sleep();
+    if (this.#body.type === Body.DYNAMIC) this.#runtime.sleepBody(this.id);
   }
 
   wakeUp(): void {
@@ -699,6 +755,9 @@ export class CannonKernelRuntime {
   readonly #activeWorldMeshChunkKeys = new Set<string>();
   readonly #activeWorldMeshChunkReferenceCounts = new Map<string, number>();
   readonly #worldMeshChunkReferenceCounts = new Map<string, number>();
+  // Keep the last known signature until a successful scan. A failed first
+  // scan has no baseline (null), distinct from a known empty chunk ("").
+  readonly #pendingMeshSignatures = new Map<string, string | null>();
   readonly #worldMeshHighPriorityQueue = new Map<string, WorldMeshChunkRequest>();
   readonly #worldMeshNormalPriorityQueue = new Map<string, WorldMeshChunkRequest>();
   readonly #worldColliderBodies = new Map<string, Body>();
@@ -708,7 +767,10 @@ export class CannonKernelRuntime {
   #worldMeshAuditCoordinator: CannonWorldMeshAuditCoordinator | undefined;
   #worldBlockSensorPredicate: ((block: Block) => boolean) | undefined;
   #worldColliderLayout: GreedyBox[] = [];
-  readonly #world = new World();
+  readonly #solver = new ContactSolver();
+  readonly #paused = new Map<Body, { linear: Vec3; angular: Vec3 }>();
+  readonly #islands = new SleepIslands(body => this.#paused.has(body));
+  readonly #world = new World({ solver: this.#solver });
   #fixedTimeStep = DEFAULT_FIXED_TIME_STEP;
   #angularDamping = SABLE_DEFAULT_UNIVERSAL_DRAG;
   #linearDamping = SABLE_DEFAULT_UNIVERSAL_DRAG;
@@ -721,6 +783,9 @@ export class CannonKernelRuntime {
   #worldMeshWaitForMissingChunks = false;
 
   constructor(options: CannonKernelOptions = {}) {
+    this.#world.addEventListener("postStep", () => {
+      if (this.#cannonBodies.size > 1) this.#islands.synchronize(this.#world);
+    });
     this.configure(options);
   }
 
@@ -746,8 +811,8 @@ export class CannonKernelRuntime {
       // synthetic sleep state so the uncached path can continue integrating.
       for (const [id, record] of this.#bodyRecords) {
         if (!record.worldMeshWaiting) continue;
-        record.worldMeshWaiting = false;
-        this.#cannonBodies.get(id)?.wakeUp();
+        const body = this.#cannonBodies.get(id);
+        if (body) this.resumeBodyFromWorldMeshWait(body, record);
       }
     }
     this.#worldMeshWaitForMissingChunks = options.worldMeshWaitForMissingChunks
@@ -764,7 +829,7 @@ export class CannonKernelRuntime {
     this.#world.defaultContactMaterial.frictionEquationStiffness = DEFAULT_CONTACT_STIFFNESS;
     this.#world.defaultContactMaterial.frictionEquationRelaxation = DEFAULT_CONTACT_RELAXATION;
     if (!(this.#world.narrowphase instanceof BoxNarrowphase)) {
-      this.#world.narrowphase = new BoxNarrowphase(this.#world);
+      this.#world.narrowphase = new BoxNarrowphase(this.#world, BOX_CONTACT_SLOP);
     }
     this.#world.narrowphase.enableFrictionReduction = false;
     // Reuse the SAP instance: replacing it on every quality change leaves its
@@ -774,10 +839,8 @@ export class CannonKernelRuntime {
       this.#world.broadphase.useBoundingBoxes = true;
     }
     (this.#world.broadphase as AabbSAPBroadphase).autoDetectAxis();
-    if (this.#world.solver instanceof GSSolver) {
-      this.#world.solver.iterations = options.solverIterations ?? DEFAULT_SOLVER_ITERATIONS;
-      this.#world.solver.tolerance = DEFAULT_SOLVER_TOLERANCE;
-    }
+    this.#solver.iterations = options.solverIterations ?? DEFAULT_SOLVER_ITERATIONS;
+    this.#solver.tolerance = DEFAULT_SOLVER_TOLERANCE;
     this.#linearDamping = options.linearDamping ?? this.#linearDamping;
     this.#angularDamping = options.angularDamping ?? this.#angularDamping;
     for (const body of this.#world.bodies) {
@@ -844,7 +907,7 @@ export class CannonKernelRuntime {
     });
     for (const shapeDefinition of collider.shapes) {
       const shape = createCannonShape(shapeDefinition.primitive);
-      shape.material = material;
+      shape.material = this.getShapeMaterial(shapeDefinition, material);
       shape.collisionResponse = shapeDefinition.collisionResponse !== false;
       if (shapeDefinition.collisionTag !== undefined) {
         this.#collisionTagsByShape.set(shape, shapeDefinition.collisionTag);
@@ -883,6 +946,16 @@ export class CannonKernelRuntime {
     updateDynamicBodyMassProperties(body);
     this.#world.addBody(body);
     const handle = new CannonKernelBody(id, this, body, options.name);
+    if (body.type === Body.DYNAMIC) {
+      body.addEventListener("wakeup", () => {
+        this.#solver.invalidate(body);
+        const record = this.#bodyRecords.get(id);
+        // Cannon also wakes bodies on impact, outside our wakeBody guard.
+        // A terrain wait must stay frozen until the cache is available.
+        if (record?.worldMeshWaiting) this.pauseBodyForWorldMesh(body, record);
+        else this.#islands.wakePartners(body);
+      });
+    }
     this.#bodies.set(id, handle);
     this.#cannonBodies.set(id, body);
     this.#handlesByCannonBody.set(body, handle);
@@ -898,6 +971,7 @@ export class CannonKernelRuntime {
       ),
       buoyancyVolume: totalBuoyancyVolume(buoyancyPoints),
       collider,
+      terrainScanShapes: getTerrainScanShapes(collider),
       colliderLocalCenter: { ...collider.localCenter },
       dimension,
       entity,
@@ -947,9 +1021,9 @@ export class CannonKernelRuntime {
   getStats(): PhysicsWorldStats {
     let activeBodyCount = 0;
     let sleepingBodyCount = 0;
-    for (const body of this.#world.bodies) {
+    for (const [id, body] of this.#cannonBodies) {
       if (body.type !== Body.DYNAMIC) continue;
-      const waiting = this.#bodyRecords.get(body.id)?.worldMeshWaiting === true;
+      const waiting = this.isBodyWorldMeshWaiting(id);
       if (body.sleepState === Body.SLEEPING && !waiting) sleepingBodyCount++;
       else activeBodyCount++;
     }
@@ -971,30 +1045,41 @@ export class CannonKernelRuntime {
     return this.#bodyRecords.get(id)?.worldMeshWaiting === true;
   }
 
-  wakeBody(id: number): void {
+  sleepBody(id: number): void {
+    const body = this.#cannonBodies.get(id);
+    if (!body || body.type !== Body.DYNAMIC || this.#paused.has(body)) return;
+    body.sleep();
+    // On load, both halves of a stack can already be sleeping before the
+    // first substep. Connect each restored pair once, in either load order.
+    const narrowphase = this.#world.narrowphase as BoxNarrowphase;
+    for (const other of this.#cannonBodies.values()) {
+      if (other !== body && other.type === Body.DYNAMIC && other.sleepState === Body.SLEEPING
+        && !this.#paused.has(other) && narrowphase.hasRestoredContact(body, other)) {
+        this.#islands.linkSleeping(body, other);
+      }
+    }
+  }
+
+  wakeBody(id: number, invalidateContacts = false): void {
     const body = this.#cannonBodies.get(id);
     const record = this.#bodyRecords.get(id);
-    if (!body || body.type === Body.STATIC || record?.worldMeshWaiting) return;
+    if (!body) return;
+    if (invalidateContacts) this.#solver.invalidate(body);
+    if (body.type === Body.STATIC || record?.worldMeshWaiting) return;
     body.wakeUp();
   }
 
   private pauseBodyForWorldMesh(body: Body, record: CannonBodyRecord): void {
-    if (!record.worldMeshWaiting) {
-      // Body.sleep() clears velocities in Cannon. Restore them immediately so
-      // a cache wait does not turn into an artificial loss of momentum.
-      const velocity = body.velocity.clone();
-      const angularVelocity = body.angularVelocity.clone();
-      body.sleep();
-      body.velocity.copy(velocity);
-      body.angularVelocity.copy(angularVelocity);
+    let saved = this.#paused.get(body);
+    if (!saved) {
+      saved = { linear: new Vec3(), angular: new Vec3() };
+      this.#paused.set(body, saved);
       record.worldMeshWaiting = true;
-    } else if (body.sleepState !== Body.SLEEPING) {
-      const velocity = body.velocity.clone();
-      const angularVelocity = body.angularVelocity.clone();
-      body.sleep();
-      body.velocity.copy(velocity);
-      body.angularVelocity.copy(angularVelocity);
     }
+    // Keep momentum available for the next terrain prediction. Calling
+    // Body.sleep() here would also zero both velocities.
+    body.sleepState = Body.SLEEPING;
+    body.wakeUpAfterNarrowphase = false;
     // Forces applied by drag or another callback while paused must not pile up
     // while the world has no integration step for this body.
     body.force.setZero();
@@ -1004,6 +1089,7 @@ export class CannonKernelRuntime {
   private resumeBodyFromWorldMeshWait(body: Body, record: CannonBodyRecord): void {
     if (!record.worldMeshWaiting) return;
     record.worldMeshWaiting = false;
+    this.#paused.delete(body);
     body.aabbNeedsUpdate = true;
     body.wakeUp();
   }
@@ -1095,7 +1181,7 @@ export class CannonKernelRuntime {
     for (const shape of [...body.shapes]) body.removeShape(shape);
     for (const shapeDefinition of collider.shapes) {
       const shape = createCannonShape(shapeDefinition.primitive);
-      shape.material = body.material;
+      shape.material = this.getShapeMaterial(shapeDefinition, body.material);
       shape.collisionResponse = shapeDefinition.collisionResponse !== false;
       if (shapeDefinition.collisionTag !== undefined) {
         this.#collisionTagsByShape.set(shape, shapeDefinition.collisionTag);
@@ -1111,12 +1197,13 @@ export class CannonKernelRuntime {
       );
     }
     record.collider = collider;
+    record.terrainScanShapes = getTerrainScanShapes(collider);
     record.colliderLocalCenter = { ...collider.localCenter };
     record.halfExtents = { ...collider.boundingHalfExtents };
     record.indexedWorldSensorShapes = getIndexedWorldSensorShapes(collider);
     updateDynamicBodyMassProperties(body);
     body.aabbNeedsUpdate = true;
-    this.wakeBody(id);
+    this.wakeBody(id, true);
   }
 
   setBodyColliderIncrementally(id: number, colliderDefinition: PhysicsBodyCollider): void {
@@ -1164,7 +1251,7 @@ export class CannonKernelRuntime {
       }
 
       const shape = createCannonShape(definition.primitive);
-      shape.material = body.material;
+      shape.material = this.getShapeMaterial(definition, body.material);
       shape.collisionResponse = definition.collisionResponse !== false;
       if (definition.collisionTag !== undefined) {
         this.#collisionTagsByShape.set(shape, definition.collisionTag);
@@ -1190,13 +1277,14 @@ export class CannonKernelRuntime {
     body.shapeOffsets.splice(0, body.shapeOffsets.length, ...nextOffsets);
     body.shapeOrientations.splice(0, body.shapeOrientations.length, ...nextOrientations);
     record.collider = { ...collider, shapes: nextDefinitions };
+    record.terrainScanShapes = getTerrainScanShapes(record.collider);
     record.colliderLocalCenter = { ...collider.localCenter };
     record.halfExtents = { ...collider.boundingHalfExtents };
     record.indexedWorldSensorShapes = getIndexedWorldSensorShapes(record.collider);
     updateDynamicBodyMassProperties(body);
     body.updateBoundingRadius();
     body.aabbNeedsUpdate = true;
-    this.wakeBody(id);
+    this.wakeBody(id, true);
   }
 
   setBodyEnvironmentCollider(id: number, colliderDefinition: PhysicsBodyCollider): void {
@@ -1357,6 +1445,8 @@ export class CannonKernelRuntime {
     const record = this.#bodyRecords.get(id);
     if (record) this.clearBodyWorldMeshReferences(record);
     if (body) {
+      this.#paused.delete(body);
+      this.#islands.wakePartners(body);
       // Removing a support does not wake sleeping bodies in Cannon. Preserve the
       // current contact set so directly supported bodies can resume simulation.
       const sleepingContacts = new Set<Body>();
@@ -1446,10 +1536,11 @@ export class CannonKernelRuntime {
     if (shouldStepWorld) {
       for (let index = 0; index < this.#tickSteps; index++) {
         for (const callback of this.#beforeSubstepCallbacks) callback();
-        this.applyGravityScaleForces();
-        this.applyBuoyancyForces();
+        this.applyBodyForces();
         if (this.#indexedWorldSensorsEnabled) this.captureIndexedWorldSensorSweepStarts();
-        this.#world.step(this.#fixedTimeStep, undefined, 1);
+        if (this.#paused.size) this.stepWithPausedBodies();
+        else this.#world.step(this.#fixedTimeStep, undefined, 1);
+        (this.#world.narrowphase as BoxNarrowphase).limitImpactPenetration();
         if (this.#indexedWorldSensorsEnabled) this.emitIndexedWorldSensorCollisions();
       }
     }
@@ -1460,6 +1551,24 @@ export class CannonKernelRuntime {
       fixedTimeStep: this.#fixedTimeStep,
       runtime: this
     });
+  }
+
+  private stepWithPausedBodies(): void {
+    // Cannon damps even sleeping dynamics, and contacts read their velocity.
+    // Present a stationary support for the solve, then restore its momentum.
+    for (const [body, saved] of this.#paused) {
+      saved.linear.copy(body.velocity);
+      saved.angular.copy(body.angularVelocity);
+      body.sleep();
+    }
+    try {
+      this.#world.step(this.#fixedTimeStep, undefined, 1);
+    } finally {
+      for (const [body, saved] of this.#paused) {
+        body.velocity.copy(saved.linear);
+        body.angularVelocity.copy(saved.angular);
+      }
+    }
   }
 
   private hasAwakeDynamicBody(): boolean {
@@ -1473,6 +1582,11 @@ export class CannonKernelRuntime {
     if (this.#worldColliderLayout.length > 0) return true;
     if (this.#worldMeshCacheEnabled) {
       if (this.#activeWorldMeshChunkKeys.size > 0) return true;
+      // Sleeping bodies also need retries when terrain was unavailable on load.
+      if (
+        this.#pendingMeshSignatures.size > 0
+        && this.#stepCount % WORLD_BLOCK_SLEEP_ENVIRONMENT_SCAN_INTERVAL_TICKS === 0
+      ) return true;
       if (
         this.#worldMeshHighPriorityQueue.size > 0
         || this.#worldMeshNormalPriorityQueue.size > 0
@@ -1590,7 +1704,7 @@ export class CannonKernelRuntime {
       body: handle,
       collisionTag: this.#collisionTagsByShape.get(ownShape),
       currentTick: this.#stepCount + 1,
-      impactSpeed: Math.abs(contact.getImpactVelocityAlongNormal()),
+      impactSpeed: Math.max(0, contact.getImpactVelocityAlongNormal()),
       normal: {
         x: contact.ni.x * normalScale,
         y: contact.ni.y * normalScale,
@@ -1727,11 +1841,11 @@ export class CannonKernelRuntime {
                   };
                   (hits ??= []).push({
                     collisionTag: shape.collisionTag,
-                    impactSpeed: Math.abs(
+                    impactSpeed: Math.max(0, -(
                       pointVelocityX * contact.normalX
                       + pointVelocityY * contact.normalY
                       + pointVelocityZ * contact.normalZ
-                    ),
+                    )),
                     normal: {
                       x: contact.normalX,
                       y: contact.normalY,
@@ -1769,6 +1883,12 @@ export class CannonKernelRuntime {
     }
   }
 
+  private getShapeMaterial(shape: NormalizedColliderShape, fallback: Material | null): Material | null {
+    if (!shape.blockMaterialTypeId) return fallback;
+    const properties = this.#blockProperties.get(shape.blockMaterialTypeId);
+    return properties ? this.getOrCreateMaterial(getWorldBlockMaterialIdFromProperties(properties)) : fallback;
+  }
+
   private getOrCreateMaterial(materialId: string): Material {
     let material = this.#materials.get(materialId);
     if (!material) {
@@ -1778,25 +1898,16 @@ export class CannonKernelRuntime {
     return material;
   }
 
-  private applyGravityScaleForces(): void {
+  private applyBodyForces(): void {
     for (const [id, body] of this.#cannonBodies) {
       const record = this.#bodyRecords.get(id);
-      if (!record || body.type !== Body.DYNAMIC || record.gravityScale === 1) continue;
+      if (!record || body.type !== Body.DYNAMIC || body.sleepState === Body.SLEEPING) continue;
       const scale = record.gravityScale - 1;
-      body.force.x += body.mass * this.#world.gravity.x * scale;
-      body.force.y += body.mass * this.#world.gravity.y * scale;
-      body.force.z += body.mass * this.#world.gravity.z * scale;
-    }
-  }
-
-  private applyBuoyancyForces(): void {
-    for (const [id, body] of this.#cannonBodies) {
-      const record = this.#bodyRecords.get(id);
-      if (
-        !record
-        || body.type !== Body.DYNAMIC
-        || body.sleepState === Body.SLEEPING
-      ) continue;
+      if (scale !== 0) {
+        body.force.x += body.mass * this.#world.gravity.x * scale;
+        body.force.y += body.mass * this.#world.gravity.y * scale;
+        body.force.z += body.mass * this.#world.gravity.z * scale;
+      }
       if (record.buoyancyPoints.length === 0) {
         clearActiveBodyFluidState(record);
         continue;
@@ -2014,6 +2125,7 @@ export class CannonKernelRuntime {
     this.#activeWorldMeshChunkKeys.clear();
     this.#activeWorldMeshChunkReferenceCounts.clear();
     this.#worldMeshChunkReferenceCounts.clear();
+    this.#pendingMeshSignatures.clear();
     this.#worldMeshHighPriorityQueue.clear();
     this.#worldMeshNormalPriorityQueue.clear();
     this.#indexedWorldSensorsEnabled = false;
@@ -2307,7 +2419,7 @@ export class CannonKernelRuntime {
     this.#fluidSurfacesByDimension.clear();
 
     const clustersByDimension = new Map<Dimension, ScanBoundsCluster[]>();
-    const fluidSampleLocationsByBody = new Map<number, readonly Vector3[]>();
+    const activeScans = new Map<number, { region: TerrainRegion; locations: readonly Vector3[] }>();
     for (const [id, body] of this.#cannonBodies) {
       const record = this.#bodyRecords.get(id);
       if (!record || body.type !== Body.DYNAMIC) continue;
@@ -2318,13 +2430,13 @@ export class CannonKernelRuntime {
         body.force.setZero();
         body.torque.setZero();
         body.updateAABB();
-        const waitingBounds = getPredictedWorldMeshBounds(
+        const waitingRegion = getPredictedWorldMeshRegion(
           body,
           record,
           this.#fixedTimeStep,
           this.#tickSteps
         );
-        this.updateBodyWorldMeshRegion(record, waitingBounds, true);
+        this.updateBodyWorldMeshRegion(record, waitingRegion, true);
         if (
           this.bodyHasMissingWorldMeshChunks(record)
           && this.#worldMeshWaitForMissingChunks
@@ -2339,39 +2451,13 @@ export class CannonKernelRuntime {
         this.updateBodyWorldFluidMeshRegion(record, EMPTY_WORLD_MESH_CHUNKS);
         this.updateBodyWorldMeshRegion(
           record,
-          getSleepingEnvironmentScanCluster(body, record).bounds,
+          getSleepingEnvironmentScanCluster(body, record),
           false
         );
         continue;
       }
 
-      record.sleepEnvironmentSignature = undefined;
-      body.updateAABB();
-      const predictedBounds = getPredictedWorldMeshBounds(
-        body,
-        record,
-        this.#fixedTimeStep,
-        this.#tickSteps
-      );
-      this.updateBodyWorldMeshRegion(record, predictedBounds, true);
-      const fluidSampleLocations = this.getBodyFluidSampleLocations(body, record);
-      fluidSampleLocationsByBody.set(id, fluidSampleLocations);
-      const fluidRequests = new Map<string, WorldMeshChunkRequest>();
-      for (const location of fluidSampleLocations) {
-        const request = worldMeshChunkRequest(record.dimension, location);
-        fluidRequests.set(worldMeshChunkRequestKey(request), request);
-      }
-      this.updateBodyWorldFluidMeshRegion(record, fluidRequests);
-      if (this.bodyHasMissingWorldMeshChunks(record)) {
-        addPredictedShapeScanClusters(
-          clustersByDimension,
-          record.dimension,
-          body,
-          record,
-          this.#fixedTimeStep,
-          this.#tickSteps
-        );
-      }
+      activeScans.set(id, this.prepareActiveMesh(body, record));
     }
 
     this.processWorldMeshBuildQueues();
@@ -2379,35 +2465,36 @@ export class CannonKernelRuntime {
       this.auditWorldMeshCache();
     }
 
-    // A build or audit may have completed the last missing chunk during this
-    // sync. Resume those bodies before the physics substeps of this tick.
+    // A rebuild or audit can wake a sleeper after we detached its colliders.
+    // Restore terrain and fluid sampling before the very first gravity step.
     for (const [id, body] of this.#cannonBodies) {
       const record = this.#bodyRecords.get(id);
-      if (
-        !record
-        || body.type !== Body.DYNAMIC
-        || !record.worldMeshWaiting
-      ) continue;
-      if (
-        this.bodyHasMissingWorldMeshChunks(record)
-        && this.#worldMeshWaitForMissingChunks
-      ) {
+      if (!record || body.type !== Body.DYNAMIC) continue;
+      if (record.worldMeshWaiting) {
+        if (this.#worldMeshWaitForMissingChunks && this.bodyHasMissingWorldMeshChunks(record)) {
+          this.pauseBodyForWorldMesh(body, record);
+          continue;
+        }
+        this.resumeBodyFromWorldMeshWait(body, record);
+      } else if (body.sleepState === Body.SLEEPING) {
+        // A missing passive chunk is not an integration pause. Otherwise
+        // completing a background build would wake a genuinely sleeping body.
+        continue;
+      }
+      let scan = activeScans.get(id);
+      if (!scan) {
+        scan = this.prepareActiveMesh(body, record);
+        activeScans.set(id, scan);
+      }
+      // Defer temporary scans until this tick's builds have had a chance to
+      // fill the cache. Low quality only waits, never needs a temporary mesh.
+      if (!this.bodyHasMissingWorldMeshChunks(record)) continue;
+      if (this.#worldMeshWaitForMissingChunks) {
         this.pauseBodyForWorldMesh(body, record);
       } else {
-        this.resumeBodyFromWorldMeshWait(body, record);
-      }
-    }
-
-    if (this.#worldMeshWaitForMissingChunks) {
-      for (const [id, body] of this.#cannonBodies) {
-        const record = this.#bodyRecords.get(id);
-        if (
-          !record
-          || body.type !== Body.DYNAMIC
-          || record.worldMeshWaiting
-          || !this.bodyHasMissingWorldMeshChunks(record)
-        ) continue;
-        this.pauseBodyForWorldMesh(body, record);
+        addPredictedShapeScanClusters(
+          clustersByDimension, record.dimension, body, record, this.#fixedTimeStep, this.#tickSteps, scan.region
+        );
       }
     }
 
@@ -2419,7 +2506,6 @@ export class CannonKernelRuntime {
       const coverages: WorldScanCoverage[] = [];
       fullyScannedCoverageByDimension.set(dimension, coverages);
       const missingClusters = getMissingWorldMeshScanClusters(dimension, clusters, cache);
-      if (this.#worldMeshWaitForMissingChunks) continue;
       for (const cluster of missingClusters) {
         const scan = scanWorldSolidBlocks(
           dimension,
@@ -2489,7 +2575,7 @@ export class CannonKernelRuntime {
         queried = new Set();
         buoyancyQueriesByDimension.set(record.dimension, queried);
       }
-      for (const location of fluidSampleLocationsByBody.get(id) ?? []) {
+      for (const location of activeScans.get(id)?.locations ?? []) {
         const key = `${location.x},${location.y},${location.z}`;
         if (fluidSurfaces.has(key) || queried.has(key)) continue;
         queried.add(key);
@@ -2514,6 +2600,21 @@ export class CannonKernelRuntime {
         }
       }
     }
+  }
+
+  private prepareActiveMesh(body: Body, record: CannonBodyRecord) {
+    record.sleepEnvironmentSignature = undefined;
+    body.updateAABB();
+    const region = getPredictedWorldMeshRegion(body, record, this.#fixedTimeStep, this.#tickSteps);
+    this.updateBodyWorldMeshRegion(record, region, true);
+    const locations = this.getBodyFluidSampleLocations(body, record);
+    const requests = new Map<string, WorldMeshChunkRequest>();
+    for (const location of locations) {
+      const request = worldMeshChunkRequest(record.dimension, location);
+      requests.set(worldMeshChunkRequestKey(request), request);
+    }
+    this.updateBodyWorldFluidMeshRegion(record, requests);
+    return { region, locations };
   }
 
   private getBodyFluidSampleLocations(
@@ -2543,13 +2644,14 @@ export class CannonKernelRuntime {
 
   private updateBodyWorldMeshRegion(
     record: CannonBodyRecord,
-    bounds: IntegerBounds,
+    { bounds, members }: TerrainRegion,
     active: boolean
   ): void {
-    const signature = worldMeshChunkRegionSignature(bounds);
+    const mask = worldMeshChunkMask(bounds, members);
+    const signature = worldMeshChunkRegionSignature(bounds, mask);
     if (record.worldMeshRegionSignature !== signature) {
       const previous = record.worldMeshChunks ?? EMPTY_WORLD_MESH_CHUNKS;
-      const nextRequests = getWorldMeshChunkRequests(record.dimension, bounds);
+      const nextRequests = getWorldMeshChunkRequests(record.dimension, bounds, mask);
       const next = new Map<string, WorldMeshChunkRequest>();
       for (const request of nextRequests) next.set(worldMeshChunkRequestKey(request), request);
       const nextMap: ReadonlyMap<string, WorldMeshChunkRequest> = next.size === 0 ? EMPTY_WORLD_MESH_CHUNKS : next;
@@ -2650,6 +2752,7 @@ export class CannonKernelRuntime {
       return;
     }
     this.#worldMeshChunkReferenceCounts.delete(key);
+    this.#pendingMeshSignatures.delete(key);
     this.#worldMeshHighPriorityQueue.delete(key);
     this.#worldMeshNormalPriorityQueue.delete(key);
     const chunk = this.#worldMeshCache?.get(key);
@@ -2734,6 +2837,13 @@ export class CannonKernelRuntime {
         if ((this.#activeWorldMeshChunkReferenceCounts.get(key) ?? 0) > 0) {
           this.attachWorldMeshChunk(key, chunk);
         }
+        const previous = this.#pendingMeshSignatures.get(key);
+        if (previous !== undefined) {
+          this.#pendingMeshSignatures.delete(key);
+          if (previous !== null) this.wakeChangedMeshSleepers(key, previous, chunk);
+        }
+      } else if (this.#worldMeshChunkReferenceCounts.has(key) && !this.#pendingMeshSignatures.has(key)) {
+        this.#pendingMeshSignatures.set(key, null);
       }
       built++;
       if (built >= budget) break;
@@ -2869,6 +2979,13 @@ export class CannonKernelRuntime {
     ) return;
     const candidateKey = targetKey;
     this.#worldMeshAuditScansThisTick = 1;
+    // On a previously empty chunk a single native probe often suffices.
+    // Never charge occupied terrain an extra call on every build.
+    if (!candidate.signature && isWorldScanEmpty(candidate.dimension, candidate.bounds)) {
+      coordinator.lastAuditTick = coordinator.currentTick;
+      candidate.lastAuditedTick = this.#stepCount;
+      return;
+    }
     const scanned = scanWorldMeshChunk(
       candidate.dimension,
       candidate.bounds.minX,
@@ -2891,7 +3008,7 @@ export class CannonKernelRuntime {
     if ((this.#activeWorldMeshChunkReferenceCounts.get(candidateKey) ?? 0) > 0) {
       this.attachWorldMeshChunk(candidateKey, scanned);
     }
-    this.wakeBodiesUsingWorldMeshChunk(candidateKey);
+    this.wakeChangedMeshSleepers(candidateKey, candidate.signature, scanned);
   }
 
   private findWorldMeshAuditCandidate(
@@ -2986,28 +3103,29 @@ export class CannonKernelRuntime {
     }
     cache.delete(key);
     this.#worldMeshNormalPriorityQueue.delete(key);
-    const referenced = this.wakeBodiesUsingWorldMeshChunk(key);
-    if (referenced) this.queueWorldMeshChunk(request, true);
+    if (this.#worldMeshChunkReferenceCounts.has(key)) {
+      // Multiple notifications can precede one build. Keep the last actual
+      // collision data, without retaining any detached Cannon bodies.
+      if (chunk) this.#pendingMeshSignatures.set(key, chunk.signature);
+      this.queueWorldMeshChunk(request, true);
+    }
     if (this.#worldColliderBodies.size > 0) {
       this.clearWorldBlockColliders();
       this.#worldColliderLayout = [];
     }
   }
 
-  private wakeBodiesUsingWorldMeshChunk(key: string): boolean {
-    let referenced = false;
+  private wakeChangedMeshSleepers(key: string, previous: string, chunk: CachedWorldMeshChunk): void {
+    if (previous === chunk.signature) return;
+    let changes: ChangedWorldMeshCell[] | undefined;
     for (const [id, record] of this.#bodyRecords) {
-      if (
-        !record.worldMeshChunks?.has(key)
-        && !record.worldFluidMeshChunks?.has(key)
-      ) continue;
-      referenced = true;
-      record.sleepEnvironmentSignature = undefined;
-      // An invalidated chunk is queued again below; a waiting body must remain
-      // paused until every active chunk is ready.
-      if (!record.worldMeshWaiting) this.wakeBody(id);
+      if (record.worldMeshWaiting || !record.worldMeshChunks?.has(key)) continue;
+      const body = this.#cannonBodies.get(id);
+      if (!body || body.sleepState !== Body.SLEEPING) continue;
+      changes ??= changedWorldMeshCells(previous, chunk);
+      if (!changes.length) return;
+      if (sleepingBodyTouchesChanges(body, record, changes)) this.wakeBody(id);
     }
-    return referenced;
   }
 
   private pruneWorldMeshCache(): void {
@@ -3079,16 +3197,49 @@ function makeContactMaterialKey(left: string, right: string): string {
   return left < right ? `${left}:${right}` : `${right}:${left}`;
 }
 
+// A tilted trunk's world AABB can be mostly empty. Split only its local
+// query bounds, once per collider edit. Each piece still gets the full
+// translation margin and its own angular sweep about the real center of mass.
+function getTerrainScanShapes(collider: NormalizedBodyCollider): readonly TerrainScanShape[] {
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  let parts: TerrainScanShape[] | undefined;
+  for (let i = 0; i < collider.shapes.length; i++) {
+    const shape = collider.shapes[i]!;
+    const { localBoundsMin: min, localBoundsMax: max } = shape;
+    const dx = max.x - min.x, dy = max.y - min.y, dz = max.z - min.z;
+    const length = Math.max(dx, dy, dz);
+    if (length < 2 * size || dx + dy + dz - length > size) {
+      parts?.push(shape);
+      continue;
+    }
+    parts ??= collider.shapes.slice(0, i);
+    const axis = dx === length ? "x" : dy === length ? "y" : "z";
+    const count = Math.min(16, Math.ceil(length / size));
+    for (let n = 0; n < count; n++) {
+      const start = n === 0 ? min[axis] : min[axis] + length * n / count;
+      const end = n + 1 === count ? max[axis] : min[axis] + length * (n + 1) / count;
+      parts.push({
+        localBoundsMin: { ...min, [axis]: start },
+        localBoundsMax: { ...max, [axis]: end }
+      });
+    }
+  }
+  return parts ?? collider.shapes;
+}
+
 function getPredictedShapeScanBounds(
   body: Body,
   record: CannonBodyRecord,
   fixedTimeStep: number,
   tickSteps: number
 ): IntegerBounds[] {
-  const marginX = getVelocityMargin(body.velocity.x, fixedTimeStep, tickSteps);
-  const marginY = getVelocityMargin(body.velocity.y, fixedTimeStep, tickSteps);
-  const marginZ = getVelocityMargin(body.velocity.z, fixedTimeStep, tickSteps);
   const time = fixedTimeStep * tickSteps;
+  const minMarginX = getVelocityMargin(-body.velocity.x * time);
+  const minMarginY = getVelocityMargin(-body.velocity.y * time);
+  const minMarginZ = getVelocityMargin(-body.velocity.z * time);
+  const maxMarginX = getVelocityMargin(body.velocity.x * time);
+  const maxMarginY = getVelocityMargin(body.velocity.y * time);
+  const maxMarginZ = getVelocityMargin(body.velocity.z * time);
   const angularTravel = Math.hypot(
     body.angularVelocity.x,
     body.angularVelocity.y,
@@ -3097,7 +3248,7 @@ function getPredictedShapeScanBounds(
   const predictedRotation = angularTravel > 1e-12 && angularTravel < Math.PI
     ? predictBodyRotation(body.quaternion, body.angularVelocity, time, angularTravel)
     : undefined;
-  return record.collider.shapes.map(shape => {
+  return record.terrainScanShapes.map(shape => {
     const minX = shape.localBoundsMin.x - record.localCenterOfMass.x;
     const minY = shape.localBoundsMin.y - record.localCenterOfMass.y;
     const minZ = shape.localBoundsMin.z - record.localCenterOfMass.z;
@@ -3159,12 +3310,12 @@ function getPredictedShapeScanBounds(
       sweptMaxZ = Math.max(currentBounds.max.z, predictedBounds.max.z) + sagitta;
     }
     return {
-      maxX: Math.floor(sweptMaxX + marginX),
-      maxY: Math.floor(sweptMaxY + marginY),
-      maxZ: Math.floor(sweptMaxZ + marginZ),
-      minX: Math.floor(sweptMinX - marginX),
-      minY: Math.floor(sweptMinY - marginY),
-      minZ: Math.floor(sweptMinZ - marginZ)
+      maxX: Math.floor(sweptMaxX + maxMarginX),
+      maxY: Math.floor(sweptMaxY + maxMarginY),
+      maxZ: Math.floor(sweptMaxZ + maxMarginZ),
+      minX: Math.floor(sweptMinX - minMarginX),
+      minY: Math.floor(sweptMinY - minMarginY),
+      minZ: Math.floor(sweptMinZ - minMarginZ)
     };
   });
 }
@@ -3205,7 +3356,7 @@ function getShadowScanShapes(
     Math.abs(rotation02) + Math.abs(rotation12) + Math.abs(rotation22)
   );
 
-  return record.collider.shapes.map(shape => {
+  return record.terrainScanShapes.map(shape => {
     const minX = shape.localBoundsMin.x - record.localCenterOfMass.x;
     const minY = shape.localBoundsMin.y - record.localCenterOfMass.y;
     const minZ = shape.localBoundsMin.z - record.localCenterOfMass.z;
@@ -3255,30 +3406,27 @@ function getPredictedBodyScanBounds(
   fixedTimeStep: number,
   tickSteps: number
 ): IntegerBounds {
-  const marginX = getVelocityMargin(body.velocity.x, fixedTimeStep, tickSteps);
-  const marginY = getVelocityMargin(body.velocity.y, fixedTimeStep, tickSteps);
-  const marginZ = getVelocityMargin(body.velocity.z, fixedTimeStep, tickSteps);
+  const time = fixedTimeStep * tickSteps;
   return {
-    maxX: Math.floor(body.aabb.upperBound.x + marginX),
-    maxY: Math.floor(body.aabb.upperBound.y + marginY),
-    maxZ: Math.floor(body.aabb.upperBound.z + marginZ),
-    minX: Math.floor(body.aabb.lowerBound.x - marginX),
-    minY: Math.floor(body.aabb.lowerBound.y - marginY),
-    minZ: Math.floor(body.aabb.lowerBound.z - marginZ)
+    maxX: Math.floor(body.aabb.upperBound.x + getVelocityMargin(body.velocity.x * time)),
+    maxY: Math.floor(body.aabb.upperBound.y + getVelocityMargin(body.velocity.y * time)),
+    maxZ: Math.floor(body.aabb.upperBound.z + getVelocityMargin(body.velocity.z * time)),
+    minX: Math.floor(body.aabb.lowerBound.x - getVelocityMargin(-body.velocity.x * time)),
+    minY: Math.floor(body.aabb.lowerBound.y - getVelocityMargin(-body.velocity.y * time)),
+    minZ: Math.floor(body.aabb.lowerBound.z - getVelocityMargin(-body.velocity.z * time))
   };
 }
 
-function getPredictedWorldMeshBounds(
+function getPredictedWorldMeshRegion(
   body: Body,
   record: CannonBodyRecord,
   fixedTimeStep: number,
   tickSteps: number
-): IntegerBounds {
-  const shapeBounds = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
-  if (shapeBounds.length === 0) {
-    return getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
-  }
-  return shapeBounds.slice(1).reduce(mergeIntegerBounds, shapeBounds[0]!);
+): TerrainRegion {
+  const members = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
+  if (!members.length) members.push(getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps));
+  const bounds = members.slice(1).reduce(mergeIntegerBounds, members[0]!);
+  return { bounds, members };
 }
 
 function cannonAabbToPhysicsAabb(body: Body): PhysicsBodyAabb {
@@ -3296,6 +3444,52 @@ function cannonAabbToPhysicsAabb(body: Body): PhysicsBodyAabb {
   };
 }
 
+function getShapeWorldBounds(body: Body, record: CannonBodyRecord, shape: NormalizedColliderShape) {
+  return transformAxisAlignedBounds(
+    shape.localBoundsMin.x - record.localCenterOfMass.x,
+    shape.localBoundsMin.y - record.localCenterOfMass.y,
+    shape.localBoundsMin.z - record.localCenterOfMass.z,
+    shape.localBoundsMax.x - record.localCenterOfMass.x,
+    shape.localBoundsMax.y - record.localCenterOfMass.y,
+    shape.localBoundsMax.z - record.localCenterOfMass.z,
+    body.quaternion,
+    body.position
+  );
+}
+
+function sleepingBodyTouchesChanges(
+  body: Body, record: CannonBodyRecord, changes: readonly ChangedWorldMeshCell[]
+): boolean {
+  const margin = SLEEP_CONTACT_MARGIN;
+  for (const shape of record.environmentCollider.shapes) {
+    const { min, max } = getShapeWorldBounds(body, record, shape);
+    let axes: Float64Array | undefined;
+    for (const cell of changes) {
+      if (
+        cell.x > max.x + margin || cell.x + 1 < min.x - margin
+        || cell.y > max.y + margin || cell.y + cell.height < min.y - margin
+        || cell.z > max.z + margin || cell.z + 1 < min.z - margin
+      ) continue;
+      // A diagonal log's world AABB can cover many unrelated blocks. Test
+      // the oriented local bounds only for cells that passed the cheap check.
+      axes ??= prepareOrientedBoxAabbSatAxes(
+        quaternionRotationMatrix(body.quaternion),
+        (shape.localBoundsMax.x - shape.localBoundsMin.x) / 2,
+        (shape.localBoundsMax.y - shape.localBoundsMin.y) / 2,
+        (shape.localBoundsMax.z - shape.localBoundsMin.z) / 2
+      );
+      if (findOrientedBoxAabbContactNormal(
+        axes,
+        (min.x + max.x) / 2 - (cell.x + 0.5),
+        (min.y + max.y) / 2 - (cell.y + cell.height / 2),
+        (min.z + max.z) / 2 - (cell.z + 0.5),
+        0.5, cell.height / 2, 0.5, margin
+      )) return true;
+    }
+  }
+  return false;
+}
+
 function getColliderWorldAabb(
   body: Body,
   record: CannonBodyRecord,
@@ -3306,16 +3500,7 @@ function getColliderWorldAabb(
     min: { x: Number.POSITIVE_INFINITY, y: Number.POSITIVE_INFINITY, z: Number.POSITIVE_INFINITY }
   };
   for (const shape of collider.shapes) {
-    const transformed = transformAxisAlignedBounds(
-      shape.localBoundsMin.x - record.localCenterOfMass.x,
-      shape.localBoundsMin.y - record.localCenterOfMass.y,
-      shape.localBoundsMin.z - record.localCenterOfMass.z,
-      shape.localBoundsMax.x - record.localCenterOfMass.x,
-      shape.localBoundsMax.y - record.localCenterOfMass.y,
-      shape.localBoundsMax.z - record.localCenterOfMass.z,
-      body.quaternion,
-      body.position
-    );
+    const transformed = getShapeWorldBounds(body, record, shape);
     result.min.x = Math.min(result.min.x, transformed.min.x);
     result.min.y = Math.min(result.min.y, transformed.min.y);
     result.min.z = Math.min(result.min.z, transformed.min.z);
@@ -3345,16 +3530,7 @@ function getSleepingEnvironmentScanCluster(
   record: CannonBodyRecord
 ): ScanBoundsCluster {
   const members = record.environmentCollider.shapes.map(shape => {
-    const transformed = transformAxisAlignedBounds(
-      shape.localBoundsMin.x - record.localCenterOfMass.x,
-      shape.localBoundsMin.y - record.localCenterOfMass.y,
-      shape.localBoundsMin.z - record.localCenterOfMass.z,
-      shape.localBoundsMax.x - record.localCenterOfMass.x,
-      shape.localBoundsMax.y - record.localCenterOfMass.y,
-      shape.localBoundsMax.z - record.localCenterOfMass.z,
-      body.quaternion,
-      body.position
-    );
+    const transformed = getShapeWorldBounds(body, record, shape);
     return {
       maxX: Math.floor(transformed.max.x + DEFAULT_WORLD_BLOCK_SCAN_MARGIN),
       maxY: Math.floor(transformed.max.y + DEFAULT_WORLD_BLOCK_SCAN_MARGIN),
@@ -3368,10 +3544,12 @@ function getSleepingEnvironmentScanCluster(
   return { bounds, members, shadowFilterEligible: false, sparse: members.length > 1 };
 }
 
-function getVelocityMargin(velocity: number, fixedTimeStep: number, tickSteps: number): number {
+// Terrain refresh runs once per tick, including in the three-substep mode.
+// Only extend the leading side for fast travel. Bound the work on bad inputs.
+function getVelocityMargin(travel: number): number {
   return Math.min(
-    DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN,
-    DEFAULT_WORLD_BLOCK_SCAN_MARGIN + Math.abs(velocity) * fixedTimeStep * tickSteps
+    travel > 0 ? MAX_FORWARD_SWEEP_MARGIN : DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN,
+    DEFAULT_WORLD_BLOCK_SCAN_MARGIN + Math.abs(travel)
   );
 }
 
@@ -3381,15 +3559,16 @@ function addPredictedShapeScanClusters(
   body: Body,
   record: CannonBodyRecord,
   fixedTimeStep: number,
-  tickSteps: number
+  tickSteps: number,
+  region?: TerrainRegion
 ): void {
-  const bodyBounds = getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
-  const shadowFilterEligible = record.collider.shapes.length <= WORLD_BLOCK_SHADOW_MAX_SHAPES
+  const bodyBounds = region?.bounds ?? getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
+  const shadowFilterEligible = record.terrainScanShapes.length <= WORLD_BLOCK_SHADOW_MAX_SHAPES
     && integerBoundsVolume(bodyBounds) >= WORLD_BLOCK_SHADOW_MIN_SCAN_VOLUME;
   const shadowShapes = shadowFilterEligible
     ? getShadowScanShapes(body, record, fixedTimeStep, tickSteps)
     : undefined;
-  if (record.collider.shapes.length <= 1) {
+  if (record.terrainScanShapes.length <= 1) {
     addScanBoundsCluster(
       clustersByDimension,
       dimension,
@@ -3400,7 +3579,7 @@ function addPredictedShapeScanClusters(
     );
     return;
   }
-  const shapeBounds = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
+  const shapeBounds = region?.members ?? getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
   const shapeClusters: ScanBoundsCluster[] = [];
   for (let index = 0; index < shapeBounds.length; index++) {
     const bounds = shapeBounds[index]!;

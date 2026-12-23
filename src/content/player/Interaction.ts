@@ -8,7 +8,7 @@ import {
   world,
   type Entity,
   type EntityInventoryComponent,
-  type ItemStack,
+  ItemStack,
   type ItemUseBeforeEvent,
   type Player,
   type PlayerSwingStartAfterEvent,
@@ -20,6 +20,7 @@ import {
   type PhysicsDimension,
   type PhysicsWorld
 } from "@src/Physics";
+import { acceptsTreeItem, treeItemAction } from "@src/content/tree/contraption/BlockInteraction";
 import {
   getTreePhysicsPerformanceLevel,
   TREE_PHYSICS_PERFORMANCE_LOW
@@ -29,7 +30,8 @@ import {
   INTERACTION_REACH,
   BLOCK_CRACK_ENTITY_TYPE_ID,
   BLOCK_OUTLINE_ENTITY_TYPE_ID,
-  WORLD_BLOCK_OCCLUSION_EPSILON,
+  rayTouchesChanges,
+  worldBlockPrecedes,
   type ContraptionBlockBreakHandler,
   type ContraptionBlockMiningEffectHandler,
   type ContraptionBlockPlaceHandler,
@@ -37,11 +39,10 @@ import {
   type ContraptionOutlineActionTarget,
   type ContraptionRaycastResult
 } from "@src/content/contraption/interaction/OutlineController";
+import { PlacementItemStorage, PLACEMENT_CARRIER_ITEM_TYPE_ID, isPlacementCarrier } from "./PlacementItemStorage";
 import { ActivePlayerRegistry } from "@src/service/ActivePlayerRegistry";
 import {
-  dot,
   normalizeFinite as normalize,
-  subtract,
   vectorsEqual
 } from "@src/utils/Vector3Math";
 import {
@@ -72,6 +73,8 @@ import {
 // event plus deferred swing); treat a same-target repeat inside this window as
 // one action.
 const PLACE_ACTION_DEDUP_WINDOW_TICKS = 1;
+// Only unprepared interaction/Build signals expire, never a prepared carrier.
+const PLACE_SIGNAL_PAIR_WINDOW_TICKS = 5;
 const DRAG_ITEM_TYPE_ID = "minecraft:slime_ball";
 
 interface DragSession {
@@ -81,6 +84,7 @@ interface DragSession {
   itemTypeId: string;
   lastSampleTick: number;
   localGrabPoint: Vector3;
+  grabbedBlock: PhysicsContraptionBlock;
   player: Player;
   slot: number;
   targetPoint?: Vector3;
@@ -95,6 +99,8 @@ interface ContraptionRaycastCache {
   readonly maximumDistance: number;
   readonly origin: Vector3;
   readonly result: ContraptionRaycastResult | undefined;
+  occlusionTick: number;
+  occluded: boolean;
 }
 
 interface PendingPlaceAction {
@@ -103,6 +109,14 @@ interface PendingPlaceAction {
   readonly player: Player;
   readonly slot: number;
   readonly target: ContraptionOutlineActionTarget;
+}
+
+function placeActionsMatch(first: PendingPlaceAction | undefined, second: PendingPlaceAction | undefined): boolean {
+  return first !== undefined && second !== undefined
+    && Math.abs(first.originTick - second.originTick) <= PLACE_SIGNAL_PAIR_WINDOW_TICKS
+    && first.slot === second.slot && first.itemTypeId === second.itemTypeId
+    && first.target.contraptionId === second.target.contraptionId
+    && first.target.blockKey === second.target.blockKey && first.target.face === second.target.face;
 }
 
 interface PendingTouchBreakAction {
@@ -121,6 +135,9 @@ export type ContraptionEditAction = "break" | "place";
 export interface ContraptionBlockInteractionHandler {
   canInteract(contraption: PhysicsContraption, block: PhysicsContraptionBlock): boolean;
   interact(player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock): boolean;
+  setNativeInteractionGuard?(guard: (
+    player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock
+  ) => boolean): void;
   handleContraptionReplacement?(
     source: PhysicsContraption,
     replacements: readonly PhysicsContraption[]
@@ -144,24 +161,107 @@ export class PlayerInteractionController {
   readonly #lastPunchTickByPlayer = new Map<string, number>();
   readonly #lastTouchBlockInteractionTickByPlayer = new Map<string, number>();
   readonly #pendingPlaceByPlayer = new Map<string, PendingPlaceAction>();
+  readonly #unpairedBuildByPlayer = new Map<string, PendingPlaceAction>();
   readonly #pendingTouchBreakByPlayer = new Map<string, PendingTouchBreakAction>();
+  readonly #pendingTreeUse = new Map<string, PhysicsContraptionBlock>();
   readonly #raycastByPlayer = new Map<string, ContraptionRaycastCache>();
   readonly #standingChestGestureTickByPlayer = new Map<string, number>();
   readonly #players = new ActivePlayerRegistry();
+  readonly #swaps = new Map<string, {
+    player: Player; slot: number; original: ItemStack; ready: boolean;
+    build?: { target: ContraptionOutlineActionTarget; tick: number };
+  }>();
+  readonly #placementItems = new PlacementItemStorage(this.#players, id => {
+    this.#swaps.delete(id);
+    this.#clearPlaceSignals(id);
+  });
   readonly #physicsWorld: PhysicsWorld;
   readonly #outlines: ContraptionOutlineController;
   #interactionHandler?: ContraptionBlockInteractionHandler;
+  useTreeItem?: (player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock) => void;
   #started = false;
 
   constructor(physicsWorld: PhysicsWorld) {
     this.#physicsWorld = physicsWorld;
     this.#outlines = new ContraptionOutlineController(physicsWorld, this.#players);
+    this.#outlines.resolvePlacementItem = player => this.#swaps.get(player.id)?.original;
   }
 
-  tick(currentTick: number): void {
+  invalidateRays(dimensionId: string, cells: readonly Vector3[]): void {
+    this.#outlines.invalidateRays(dimensionId, cells);
+    for (const cached of this.#raycastByPlayer.values()) {
+      if (cached.dimensionId === dimensionId && cached.result && rayTouchesChanges(cached.result, cells)) {
+        cached.occlusionTick = -Infinity;
+      }
+    }
+  }
+
+  tick(currentTick: number, hasLiveContraptions = false): void {
     this.#syncStandingInteractionTargets();
     this.#interactionHandler?.tick?.(currentTick);
+    // A tool aimed into open sky may have no native block to click until
+    // we prepare the same invisible target that mining already uses.
+    if (hasLiveContraptions && currentTick % 2 === 0) {
+      for (const player of this.#players.players()) {
+        if (player.isSneaking) continue;
+        const action = treeItemAction(this.#getSelectedItem(player)?.typeId);
+        if (action) this.#outlines.prepareStandingTool(player, block => acceptsTreeItem(action, block));
+      }
+    }
     this.#outlines.tick(currentTick);
+    for (const [id, swap] of this.#swaps) {
+      if (!swap.player.isValid) this.#swaps.delete(id);
+      else if (!this.#players.hasSneakingPlayer(id)) this.#placementItems.recover(swap.player);
+    }
+    for (const player of this.#players.sneakingPlayers()) this.#prepareChest(player);
+  }
+
+  #prepareChest(player: Player): void {
+    const swap = this.#swaps.get(player.id);
+    const selected = this.#getSelectedItem(player);
+    const item = swap?.original ?? selected;
+    if (!item || player.inputInfo.lastInputModeUsed === InputMode.Touch
+      || (swap && (!isPlacementCarrier(selected) || player.selectedSlotIndex !== swap.slot))
+      || !this.#outlines.canPrepareChest(player, item)) {
+      if (swap) this.#placementItems.recover(player);
+      return;
+    }
+    // A complete fallback pair may already be waiting for the writable phase.
+    if (swap || placeActionsMatch(
+      this.#pendingPlaceByPlayer.get(player.id), this.#unpairedBuildByPlayer.get(player.id)
+    )) return;
+    const proxy = new ItemStack(PLACEMENT_CARRIER_ITEM_TYPE_ID, item.amount);
+    proxy.nameTag = item.nameTag;
+    if (player.getGameMode() === GameMode.Adventure) proxy.setCanPlaceOn(["treephysics:interaction_target"]);
+    const slot = player.selectedSlotIndex;
+    const original = this.#placementItems.swap(player, slot, proxy);
+    if (!original) return;
+    // A lone signal from before the exchange cannot authorize the new carrier.
+    this.#clearPlaceSignals(player.id);
+    const prepared = { player, slot, original, ready: false };
+    this.#swaps.set(player.id, prepared);
+    // Build may precede the inventory notification. Keep custody until it is
+    // authorized or the player stops aiming. No five-tick auto-restore.
+    system.runTimeout(() => {
+      if (this.#swaps.get(player.id) !== prepared) return;
+      prepared.ready = true;
+      this.#finishPreparedBuild(player);
+    }, 1);
+  }
+
+  #finishPreparedBuild(player: Player): void {
+    const swap = this.#swaps.get(player.id);
+    if (!swap?.ready || !swap.build || !player.isValid) return;
+    const { build, slot } = swap;
+    if (!this.#canInteract(player) || !player.isSneaking || player.inputInfo.lastInputModeUsed === InputMode.Touch
+      || player.selectedSlotIndex !== slot || !isPlacementCarrier(this.#getSelectedItem(player))) {
+      this.#placementItems.recover(player);
+      return;
+    }
+    const restored = this.#placementItems.restore(player);
+    if (!this.#swaps.delete(player.id) || !restored) return;
+    const selected = this.#getSelectedItem(player);
+    if (selected?.typeId === "minecraft:chest") this.#performPlaceAction(player, selected, build.target, build.tick);
   }
 
   handleVisualEntityLoad(entity: Entity): void {
@@ -169,7 +269,9 @@ export class PlayerInteractionController {
   }
 
   isDraggingContraption(playerId: string, contraption: PhysicsContraption): boolean {
-    return this.#drags.get(playerId)?.contraption === contraption;
+    const drag = this.#drags.get(playerId);
+    return drag?.contraption === contraption
+      && contraption.getBlockAtLocalLocation(drag.grabbedBlock.localLocation) === drag.grabbedBlock;
   }
 
   setContraptionBreakHandler(handler: ContraptionBlockBreakHandler): void {
@@ -192,6 +294,19 @@ export class PlayerInteractionController {
 
   setContraptionInteractHandler(handler: ContraptionBlockInteractionHandler): void {
     this.#interactionHandler = handler;
+    handler.setNativeInteractionGuard?.((player, contraption, block) => {
+      if (!this.#canInteract(player) || player.isSneaking) return false;
+      const itemStack = this.#getSelectedItem(player);
+      if (itemStack?.typeId === DRAG_ITEM_TYPE_ID) {
+        // Some devices send both events for one click. Share the same toggle gate.
+        this.#handleItemUse({ source: player, itemStack, cancel: false });
+        return false;
+      }
+      const target = this.#findStandingInteractionTarget(player);
+      if (target?.contraption !== contraption || target.hit.block !== block) return false;
+      this.#claimStandingChestGesture(player);
+      return true;
+    });
     this.#outlines.setInteractionTargetSuppressor(
       (contraption, block) => handler.canInteract(contraption, block)
     );
@@ -201,6 +316,23 @@ export class PlayerInteractionController {
     source: PhysicsContraption,
     replacements: readonly PhysicsContraption[]
   ): void {
+    for (const [id, drag] of this.#drags) {
+      if (drag.contraption !== source) continue;
+      // A face coordinate can be exactly half a cell away. Only the original
+      // grid entry distinguishes removal followed by placement at the same cell.
+      const cell = drag.grabbedBlock.localLocation;
+      const child = source.getBlockAtLocalLocation(cell) === drag.grabbedBlock
+        ? replacements.find(candidate => candidate.getBlockAtLocalLocation(cell)) : undefined;
+      const block = child?.getBlockAtLocalLocation(cell);
+      if (!child || !block || block.typeId !== drag.grabbedBlock.typeId) {
+        this.#stopDrag(id);
+        continue;
+      }
+      drag.contraption = child;
+      drag.grabbedBlock = block;
+      drag.lastSampleTick = -1;
+      child.body.wakeUp();
+    }
     this.#interactionHandler?.handleContraptionReplacement?.(source, replacements);
   }
 
@@ -208,6 +340,7 @@ export class PlayerInteractionController {
     if (this.#started) return;
     this.#started = true;
     this.#players.start();
+    this.#placementItems.start();
     this.#outlines.start();
     world.beforeEvents.itemUse.subscribe(event => this.#handleItemUse(event));
     world.afterEvents.itemStartUse.subscribe(event => {
@@ -231,6 +364,14 @@ export class PlayerInteractionController {
     });
     world.beforeEvents.playerInteractWithBlock.subscribe(event => {
       const { itemStack, player } = event;
+      if (isPlacementCarrier(itemStack) || this.#swaps.has(player.id)) {
+        event.cancel = true;
+        return;
+      }
+      if (this.#queueTreeItemUse(player, itemStack?.typeId)) {
+        event.cancel = true;
+        return;
+      }
       const heldItemIsBlock = itemStack !== undefined
         && BlockTypes.get(itemStack.typeId) !== undefined;
       if (
@@ -265,10 +406,12 @@ export class PlayerInteractionController {
     });
     world.afterEvents.playerSwingStart.subscribe(event => this.#handleSwing(event));
     world.afterEvents.playerHotbarSelectedSlotChange.subscribe(event => {
+      this.#placementItems.recoverIfPending(event.player);
       this.#stopDrag(event.player.id);
       this.#clearEditActionState(event.player.id);
     });
     world.afterEvents.playerDimensionChange.subscribe(event => {
+      this.#placementItems.recover(event.player);
       this.#stopDrag(event.player.id);
       this.#raycastByPlayer.delete(event.player.id);
       this.#releasePlayerInteractionSession(event.player.id);
@@ -281,6 +424,7 @@ export class PlayerInteractionController {
       this.#outlines.markInteractionTargetDirty(event.player.id);
     }, { buttons: [InputButton.Sneak] });
     world.afterEvents.playerSpawn.subscribe(event => {
+      this.#placementItems.recover(event.player);
       this.#stopDrag(event.player.id);
       this.#raycastByPlayer.delete(event.player.id);
       this.#lastDragToggleTickByPlayer.delete(event.player.id);
@@ -291,6 +435,7 @@ export class PlayerInteractionController {
     });
     world.afterEvents.entityDie.subscribe(event => {
       if (event.deadEntity.typeId !== "minecraft:player") return;
+      this.#placementItems.handleDeath(event.deadEntity as Player);
       this.#stopDrag(event.deadEntity.id);
       this.#raycastByPlayer.delete(event.deadEntity.id);
       this.#lastDragToggleTickByPlayer.delete(event.deadEntity.id);
@@ -301,6 +446,9 @@ export class PlayerInteractionController {
     });
     world.beforeEvents.playerLeave.subscribe(event => {
       const playerId = event.player.id;
+      this.#swaps.delete(playerId);
+      const leaving = event.player;
+      system.run(() => this.#placementItems.releasePlayer(leaving));
       this.#stopDrag(playerId);
       this.#raycastByPlayer.delete(playerId);
       this.#lastDragToggleTickByPlayer.delete(playerId);
@@ -313,9 +461,45 @@ export class PlayerInteractionController {
     });
   }
 
-  #handleItemUse(event: ItemUseBeforeEvent): void {
+  // Depending on the device, using a tool can produce just a native block
+  // interaction, just an item use, or both before the next writable tick.
+  #queueTreeItemUse(player: Player, item?: string): boolean {
+    const action = treeItemAction(item);
+    if (!action || player.isSneaking || !this.#canInteract(player)) return false;
+    // Hanging propagules are passable. Keep the original solid ray for nest tools.
+    const raycast = () => action === "grow" || action === "strip"
+      ? this.#outlines.captureToolTarget(player)
+      : this.#raycastPlayerAssemblies(player, INTERACTION_REACH, true);
+    const target = raycast();
+    if (!target || !acceptsTreeItem(action, target.hit.block)) return false;
+    const id = player.id;
+    if (player.inputInfo.lastInputModeUsed === InputMode.Touch) {
+      this.#lastTouchBlockInteractionTickByPlayer.set(id, system.currentTick);
+    }
+    this.#pendingTouchBreakByPlayer.delete(id);
+    if (this.#pendingTreeUse.has(id)) return true;
+    this.#pendingTreeUse.set(id, target.hit.block);
+    const slot = player.selectedSlotIndex;
+    system.run(() => {
+      if (this.#pendingTreeUse.get(id) !== target.hit.block) return;
+      this.#pendingTreeUse.delete(id);
+      if (!this.#canInteract(player) || player.isSneaking || slot !== player.selectedSlotIndex
+        || this.#getSelectedItem(player)?.typeId !== item) return;
+      const current = raycast();
+      if (current?.contraption === target.contraption && current.hit.block === target.hit.block) {
+        this.useTreeItem?.(player, current.contraption, current.hit.block);
+      }
+    });
+    return true;
+  }
+
+  #handleItemUse(event: Pick<ItemUseBeforeEvent, "source" | "itemStack" | "cancel">): void {
     const player = event.source;
     const heldItemIsSlimeBall = event.itemStack.typeId === DRAG_ITEM_TYPE_ID;
+    if (this.#queueTreeItemUse(player, event.itemStack.typeId)) {
+      event.cancel = true;
+      return;
+    }
     if (
       !heldItemIsSlimeBall
       && !player.isSneaking
@@ -354,6 +538,7 @@ export class PlayerInteractionController {
         itemTypeId: event.itemStack.typeId,
         lastSampleTick: -1,
         localGrabPoint: { ...dragTarget.hit.localLocation },
+        grabbedBlock: dragTarget.hit.block,
         player,
         slot: player.selectedSlotIndex
       };
@@ -381,13 +566,49 @@ export class PlayerInteractionController {
       this.#queueTouchBreakAction(player, event.itemStack, target);
       return;
     }
-    // Desktop block placement is handled exclusively by playerInteractWithBlock.
+    // Non-touch placement uses Build, never itemUse.
   }
 
   #handleSwing(event: PlayerSwingStartAfterEvent): void {
     const { player, swingSource } = event;
     if (!this.#canInteract(player)) return;
-    const itemStack = event.heldItemStack ?? this.#getSelectedItem(player);
+    const touch = player.inputInfo.lastInputModeUsed === InputMode.Touch;
+    const mining = swingSource === EntitySwingSource.Attack || swingSource === EntitySwingSource.Mine;
+    // Generic/use/drop swings do not move inventory. Actual moves interrupt
+    // custody through PlacementItemStorage's native inventory listeners.
+    if (!touch && !mining && swingSource !== EntitySwingSource.Build) return;
+    const swap = this.#swaps.get(player.id);
+    if (!touch && swingSource === EntitySwingSource.Build) {
+      const previous = !swap && isPlacementCarrier(event.heldItemStack)
+        ? this.#pendingPlaceByPlayer.get(player.id) ?? this.#unpairedBuildByPlayer.get(player.id)
+        : undefined;
+      const slot = player.selectedSlotIndex;
+      if ((swap && swap.slot !== slot) || (previous && previous.slot !== slot)) return;
+      const itemTypeId = swap?.original.typeId ?? previous?.itemTypeId
+        ?? (event.heldItemStack ?? this.#getSelectedItem(player))?.typeId;
+      if (itemTypeId !== "minecraft:chest") return;
+      const target = this.#outlines.captureActionTarget(player);
+      if (!target) return;
+      if (swap) {
+        // Capture the real Build once, even during the one-tick preparation gate.
+        swap.build = { target, tick: system.currentTick };
+        this.#finishPreparedBuild(player);
+      } else {
+        this.#recordPlaceSignal({ itemTypeId, originTick: system.currentTick, player, slot, target }, true);
+        this.#tryPairedPlace(player);
+      }
+      return;
+    }
+    if (mining) {
+      this.#unpairedBuildByPlayer.delete(player.id);
+      if (!touch) this.#pendingPlaceByPlayer.delete(player.id);
+    }
+    if (!swap && isPlacementCarrier(event.heldItemStack)) return;
+    if (swap) {
+      const restored = this.#placementItems.restore(player);
+      if (!this.#swaps.delete(player.id) || !restored) return;
+    }
+    const itemStack = swap ? this.#getSelectedItem(player) : event.heldItemStack ?? this.#getSelectedItem(player);
     if (
       !player.isSneaking
       && (!itemStack || itemStack.typeId === DRAG_ITEM_TYPE_ID)
@@ -533,8 +754,11 @@ export class PlayerInteractionController {
       slot: player.selectedSlotIndex,
       target
     };
+    if (player.inputInfo.lastInputModeUsed !== InputMode.Touch) {
+      if (itemStack.typeId === "minecraft:chest") this.#recordPlaceSignal(pending, false);
+      return;
+    }
     this.#pendingPlaceByPlayer.set(player.id, pending);
-    if (player.inputInfo.lastInputModeUsed !== InputMode.Touch) return;
     system.run(() => {
       if (this.#pendingPlaceByPlayer.get(player.id) !== pending) return;
       this.#pendingPlaceByPlayer.delete(player.id);
@@ -545,6 +769,45 @@ export class PlayerInteractionController {
       ) return;
       this.#performPlaceAction(player, selected, pending.target, pending.originTick);
     });
+  }
+
+  #recordPlaceSignal(action: PendingPlaceAction, isBuild: boolean): void {
+    const { player } = action;
+    const id = player.id;
+    const signals = isBuild ? this.#unpairedBuildByPlayer : this.#pendingPlaceByPlayer;
+    const other = isBuild ? this.#pendingPlaceByPlayer : this.#unpairedBuildByPlayer;
+    const previous = signals.get(id);
+    if (placeActionsMatch(previous, other.get(id)) && placeActionsMatch(previous, action)) return;
+    signals.set(id, action);
+    if (!isBuild) {
+      // The interaction arrives in a read-only before-event. Build may already
+      // be present, or may commit the pair before this callback runs.
+      system.run(() => {
+        if (signals.get(id) === action) this.#tryPairedPlace(player);
+      });
+    }
+    system.runTimeout(() => {
+      if (signals.get(id) === action && !placeActionsMatch(action, other.get(id))) signals.delete(id);
+    }, PLACE_SIGNAL_PAIR_WINDOW_TICKS + 1);
+  }
+
+  #tryPairedPlace(player: Player): void {
+    const id = player.id;
+    const pending = this.#pendingPlaceByPlayer.get(id);
+    if (!pending || !placeActionsMatch(pending, this.#unpairedBuildByPlayer.get(id))) return;
+    this.#clearPlaceSignals(id);
+    if (!this.#canInteract(player) || player.inputInfo.lastInputModeUsed === InputMode.Touch
+      || player.selectedSlotIndex !== pending.slot) return;
+    const selected = this.#getSelectedItem(player);
+    if (selected?.typeId !== pending.itemTypeId) return;
+    this.#stopDrag(id);
+    this.#pendingTouchBreakByPlayer.delete(id);
+    this.#performPlaceAction(player, selected, pending.target, pending.originTick);
+  }
+
+  #clearPlaceSignals(playerId: string): void {
+    this.#pendingPlaceByPlayer.delete(playerId);
+    this.#unpairedBuildByPlayer.delete(playerId);
   }
 
   #performPlaceAction(
@@ -573,7 +836,8 @@ export class PlayerInteractionController {
   }
 
   #clearEditActionState(playerId: string): void {
-    this.#pendingPlaceByPlayer.delete(playerId);
+    this.#clearPlaceSignals(playerId);
+    this.#pendingTreeUse.delete(playerId);
     this.#pendingTouchBreakByPlayer.delete(playerId);
     this.#lastPlaceActionByPlayer.delete(playerId);
     this.#lastTouchBlockInteractionTickByPlayer.delete(playerId);
@@ -651,6 +915,7 @@ export class PlayerInteractionController {
     const { player } = drag;
     if (
       !drag.contraption.isValid
+      || drag.contraption.getBlockAtLocalLocation(drag.grabbedBlock.localLocation) !== drag.grabbedBlock
       || !this.#canInteract(player)
       || player.isSneaking
       || player.dimension.id !== drag.dimensionId
@@ -705,7 +970,7 @@ export class PlayerInteractionController {
     // A block interaction can arrive before or after itemUse. In either order,
     // a chest-owned gesture must not leave a placement that a later Build swing
     // could commit.
-    this.#pendingPlaceByPlayer.delete(player.id);
+    this.#clearPlaceSignals(player.id);
   }
 
   #ownsStandingChestGesture(player: Player): boolean {
@@ -737,7 +1002,7 @@ export class PlayerInteractionController {
         handler.syncTarget(player, undefined, undefined);
         continue;
       }
-      const target = this.#raycastPlayerAssemblies(player, INTERACTION_REACH, true);
+      const target = this.#raycastPlayerAssemblies(player, INTERACTION_REACH, true, true);
       if (!target || !handler.canInteract(target.contraption, target.hit.block)) {
         handler.syncTarget(player, undefined, undefined);
         continue;
@@ -778,7 +1043,8 @@ export class PlayerInteractionController {
   #raycastPlayerAssemblies(
     player: Player,
     maximumDistance: number,
-    ignorePassableBlocks = false
+    ignorePassableBlocks = false,
+    preview = false
   ): ContraptionRaycastResult | undefined {
     const dimension = this.#physicsWorld.getExistingDimension(player.dimension);
     // Without assemblies the ray can never hit; skip the native player reads.
@@ -800,7 +1066,13 @@ export class PlayerInteractionController {
       && cached.ignorePassableBlocks === ignorePassableBlocks
       && vectorsEqual(cached.origin, origin)
       && vectorsEqual(cached.direction, direction)
-    ) return cached.result;
+    ) {
+      if (cached.result && (!preview || system.currentTick - cached.occlusionTick >= 4)) {
+        cached.occlusionTick = system.currentTick;
+        cached.occluded = worldBlockPrecedes(player, cached.result);
+      }
+      return cached.occluded ? undefined : cached.result;
+    }
 
     let closest: ContraptionRaycastResult | undefined;
     for (const contraption of dimension.getContraptionRaycastCandidates(
@@ -809,14 +1081,11 @@ export class PlayerInteractionController {
       maximumDistance
     )) {
       if (!contraption.isValid) continue;
-      const hit = contraption.raycast(origin, direction, maximumDistance, { ignorePassableBlocks });
+      const hit = contraption.raycast(origin, direction, maximumDistance, { ignorePassableBlocks, displayPose: true });
       if (!hit || (closest && hit.distance >= closest.hit.distance)) continue;
       closest = { contraption, direction, hit, origin };
     }
-    if (
-      !closest
-      || this.#isWorldBlockBefore(player, origin, direction, closest.hit.distance)
-    ) closest = undefined;
+    const occluded = !!closest && worldBlockPrecedes(player, closest);
     this.#raycastByPlayer.set(player.id, {
       contraptionRevision,
       dimensionId: player.dimension.id,
@@ -824,35 +1093,11 @@ export class PlayerInteractionController {
       ignorePassableBlocks,
       maximumDistance,
       origin,
-      result: closest
+      result: closest,
+      occluded,
+      occlusionTick: system.currentTick
     });
-    return closest;
-  }
-
-  #isWorldBlockBefore(
-    player: Player,
-    origin: Vector3,
-    direction: Vector3,
-    distanceToContraption: number
-  ): boolean {
-    try {
-      const hit = player.getBlockFromViewDirection({
-        includeLiquidBlocks: false,
-        includePassableBlocks: false,
-        maxDistance: DRAG_VALIDATION_REACH
-      });
-      if (!hit) return false;
-      const point = {
-        x: hit.block.location.x + hit.faceLocation.x,
-        y: hit.block.location.y + hit.faceLocation.y,
-        z: hit.block.location.z + hit.faceLocation.z
-      };
-      const blockDistance = dot(subtract(point, origin), direction);
-      return blockDistance >= 0
-        && blockDistance + WORLD_BLOCK_OCCLUSION_EPSILON < distanceToContraption;
-    } catch {
-      return false;
-    }
+    return occluded ? undefined : closest;
   }
 
   #canInteract(player: Player): boolean {
@@ -912,9 +1157,8 @@ export function resolveContraptionEditAction(
     if (swingSource === EntitySwingSource.Mine) return "break";
     return undefined;
   }
-  // A cancellable native use event is stronger evidence of placement than the
-  // accompanying generic swing. On keyboard and mouse, the native block
-  // interaction is therefore required before a Build swing can place.
+  // Unprepared non-touch placement requires both signals, in either order.
+  // The controller handles prepared Builds before touch/break arbitration.
   if (hasPendingPlace && swingSource === EntitySwingSource.Build) return "place";
   return swingSource === EntitySwingSource.Attack
     || swingSource === EntitySwingSource.Mine

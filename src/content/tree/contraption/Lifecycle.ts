@@ -1,6 +1,6 @@
 import {
   EntityDamageCause,
-  ItemStack,
+  type ItemStack,
   MolangVariableMap,
   system,
   world,
@@ -10,6 +10,8 @@ import {
   type Player,
   type Vector3
 } from "@minecraft/server";
+import { acceptsTreeItem, changeTreeBlock, finishTreeItemAction, treeItemAction } from "./BlockInteraction";
+import { discardPreparedNest, dripHoney, isFullNest, mineOccupiedNest, releaseNest } from "./Nest";
 import { DynamicPropertyJsonStore } from "@src/storage/DynamicPropertyJsonStore";
 import { meshVoxels } from "@src/physics/contraption/Mesher";
 import {
@@ -214,6 +216,7 @@ const FLUID_ENTRY_SOUND_SATURATION = 0.5;
 const LAVA_DESTRUCTION_MAX_ANCHORS = 8;
 const LAVA_DESTRUCTION_MAX_SMOKE = 32;
 const PERSISTENCE_INTERVAL_TICKS = 20;
+const HONEY_DRIP_INTERVAL_TICKS = 10;
 const SETTLEMENT_MAX_TICKS = 20;
 const RESTORE_HORIZONTAL_RADIUS = 96;
 const RESTORE_VERTICAL_RADIUS = 96;
@@ -227,6 +230,9 @@ const TREE_LAVA_SPLASH_PARTICLE_ID = "treephysics:tree_lava_splash";
 const TREE_LAVA_SMOKE_PARTICLE_ID = "treephysics:tree_lava_smoke";
 const CONTRAPTION_VISUAL_TAG_PREFIX = "treephysics_contraption_";
 const RESTORE_RETRY_TICKS = 20;
+// Pre-index failures can leave only generation chunks. Active pointers (even
+// unreadable ones) and unknown formats are never proof of an empty world.
+const UNPUBLISHED_CHUNK = /^(?:manifest|tree_[a-z0-9_]+_(?:structure|state|journal))_g_[a-z0-9]+_[a-z0-9]+_\d+$/i;
 const VISUAL_INTEGRITY_CHECK_INTERVAL_TICKS = 20;
 
 export function createContraptionVisualTag(id: string, generation: number): string {
@@ -329,6 +335,7 @@ export interface ContraptionState {
   lastSafeBounds: PhysicsBodyAabb;
   lastSafePose: SavedPose;
   fragileAttachments: Map<string, FallenFragileBlock>;
+  fullNests?: Map<string, Vector3>;
   leaves: Map<string, FallenLeaf>;
   leavesByDistance: Map<number, Set<string>>;
   leafPhysicsPlan: TreeLeafPhysicsPlan;
@@ -438,6 +445,8 @@ export class ContraptionLifecycle {
   readonly #manifestStore: DynamicPropertyJsonStore;
   readonly #store: DynamicPropertyJsonStore;
   #initialized = false;
+  #retryReadAt = 0;
+  readonly #unreadableIds = new Set<string>();
   readonly #loadedVisualReconciledDimensions = new Set<string>();
   readonly #loadedVisualReconcileRetryTick = new Map<string, number>();
   #collisionCacheTick = -1;
@@ -470,46 +479,66 @@ export class ContraptionLifecycle {
 
   initialize(): void {
     if (this.#initialized) return;
-    this.#initialized = true;
-    const manifest = this.#manifestStore.load<ContraptionManifest>();
-    if (!isContraptionManifest(manifest)) {
-      this.#chestStorage?.completeSavedBindingRegistration();
-      return;
+    const index = this.#manifestStore.read<ContraptionManifest>();
+    if (index.status === "missing") {
+      const target = this.#store.target;
+      // Scan only when the manifest is absent. Do not write or delete anything
+      // on a read fault, including an active pointer whose read returned absent.
+      try {
+        const keys = target.getDynamicPropertyIds?.();
+        const prefix = this.#store.prefix + "_";
+        if (!keys || keys.some(key => key.startsWith(prefix) && !UNPUBLISHED_CHUNK.test(key.slice(prefix.length)))) return;
+      } catch { return; }
+    } else if (index.status !== "ok" || !isContraptionManifest(index.value)) return;
+    if (index.status === "ok") {
+      for (const id of index.value.contraptionIds) {
+        this.#persistedContraptionIds.add(id);
+        this.#readTree(id);
+      }
     }
-    for (const id of manifest.contraptionIds) {
-      this.#persistedContraptionIds.add(id);
-      const stores = this.#getTreeStores(id);
+    this.#initialized = true;
+    this.#chestStorage?.completeSavedBindingRegistration(owner => {
+      // A valid index and no remaining record or edit log are required before
+      // allowing the native entity to drop its inventory at its own position.
+      if (this.#unreadableIds.size || this.#savedContraptions.has(owner)
+        || this.#persistedContraptionIds.has(owner)) return false;
+      const stores = this.#getTreeStores(owner);
+      const index = this.#manifestStore.read<ContraptionManifest>();
+      if (index.status === "failed" || (index.status === "ok"
+        && (!isContraptionManifest(index.value) || index.value.contraptionIds.includes(owner)))) return false;
+      return stores.structure.read().status === "missing" && stores.state.read().status === "missing"
+        && stores.journal.read().status === "missing";
+    });
+  }
+
+  #readTree(id: string): void {
+    const stores = this.#getTreeStores(id);
+    this.#unreadableIds.add(id);
+    try {
       const structure = stores.structure.load<SerializedContraptionStructure>();
       const state = stores.state.load<SerializedContraptionState>();
-      if (!structure || !state || structure.id !== id) {
-        this.#deletedContraptionIds.add(id);
-        continue;
-      }
+      if (!structure || !state || structure.id !== id) return;
       let tree = { ...structure, ...state };
-      // Records written before edit journaling begin at sequence zero.
-      if (tree.editJournalSequence === undefined) tree.editJournalSequence = 0;
-      const journal = stores.journal.load<SerializedContraptionEditJournal>();
-      if (journal) {
-        if (!isSerializedContraptionEditJournal(journal) || journal.id !== id) {
-          throw new Error(`Fallen tree ${id} has an invalid edit journal.`);
-        }
-        tree = applySerializedContraptionEditJournal(tree, journal);
-        this.#editJournals.set(id, journal);
+      tree.editJournalSequence ??= 0;
+      let journal = stores.journal.read<SerializedContraptionEditJournal>();
+      // Optional journals predate some saves. Confirm an absent pointer once
+      // before a live edit could overwrite the only record of a newly added box.
+      if (journal.status === "missing") journal = stores.journal.read<SerializedContraptionEditJournal>();
+      if (journal.status === "failed") return;
+      if (journal.status === "ok") {
+        if (!isSerializedContraptionEditJournal(journal.value) || journal.value.id !== id) return;
+        tree = applySerializedContraptionEditJournal(tree, journal.value);
       }
-      if (!isSerializedContraption(tree)) {
-        this.#deletedContraptionIds.add(id);
-        continue;
-      }
-      if (tree.pendingLavaDestruction) {
-        this.#deletedContraptionIds.add(id);
-        continue;
-      }
-      this.#savedContraptions.set(id, tree);
+      if (!isSerializedContraption(tree) || tree.id !== id) return;
+      createChestStorageMap(tree.chestStorages);
       this.#requireChestStorageController(tree.chestStorages);
       this.#chestStorage?.registerSavedBindings(id, tree.chestStorages);
+      if (journal.status === "ok") this.#editJournals.set(id, journal.value);
+      this.#savedContraptions.set(id, tree);
+      this.#unreadableIds.delete(id);
+    } catch {
+      // Preserve the original records, including the journal, for a later read.
     }
-    this.#chestStorage?.completeSavedBindingRegistration();
-    this.#writeSave();
   }
 
   #getTreeStores(id: string): ContraptionStores {
@@ -537,6 +566,10 @@ export class ContraptionLifecycle {
     return stores;
   }
 
+  get hasLiveContraptions(): boolean {
+    return this.#contraptions.size > 0;
+  }
+
   prepareLeafPhysicsPlan(
     snapshots: readonly CapturedTreeBlock[],
     origin: Vector3
@@ -557,6 +590,7 @@ export class ContraptionLifecycle {
 
   allocateContraptionId(): string {
     this.initialize();
+    if (!this.#initialized) throw new Error("Cannot allocate a tree while its manifest is unreadable.");
     return this.#createContraptionId();
   }
 
@@ -567,8 +601,15 @@ export class ContraptionLifecycle {
     options: ContraptionRegistrationOptions = { sleepTimeoutTicks: 60 }
   ): void {
     this.initialize();
+    if (!this.#initialized) throw new Error("Cannot register a tree while its manifest is unreadable.");
     if (options.deferPersistence && options.sourceCommitted === false) {
       throw new Error("A deferred contraption registration must already own its source blocks.");
+    }
+    // Establish an empty commit point before any first-tree record can become
+    // active. A crash between its structure, state and index writes is recoverable.
+    if (!options.deferPersistence && !this.#persistedContraptionIds.size
+      && this.#manifestStore.saveWithResult<ContraptionManifest>({ contraptionIds: [] }) === "failed") {
+      throw new Error("Could not persist the initial contraption manifest.");
     }
     const leafPhysicsPlan = options.leafPhysicsPlan
       ?? createExactLeafPhysicsPlan(snapshots, origin);
@@ -581,10 +622,12 @@ export class ContraptionLifecycle {
     const leaves = new Map<string, FallenLeaf>();
     const logs = new Map<string, Vector3>();
     const snapshotsByLocation = new Map<string, CapturedTreeBlock>();
+    let fullNests: Map<string, Vector3> | undefined;
     for (const snapshot of snapshots) {
       const localLocation = subtract(snapshot.location, origin);
       const key = locationKey(localLocation);
       snapshotsByLocation.set(key, snapshot);
+      if (isFullNest(snapshot)) (fullNests ??= new Map()).set(key, localLocation);
       if (snapshot.kind === "log") logs.set(key, localLocation);
       const fragileImpactSpeed = getContraptionFragileImpactSpeed(snapshot);
       if (fragileImpactSpeed === undefined) continue;
@@ -642,6 +685,7 @@ export class ContraptionLifecycle {
       lastSafeBounds: contraption.body.getAabb(),
       lastSafePose: getBodyPose(contraption),
       fragileAttachments,
+      fullNests,
       leaves,
       leavesByDistance: createLeafDistanceBuckets(leaves),
       leafPhysicsPlan,
@@ -694,8 +738,7 @@ export class ContraptionLifecycle {
     tree.sourceCommitted = true;
     this.#refreshTreeSnapshot(tree, system.currentTick, true);
     this.#writeSave();
-    // Initial physicalization preserves the natural tree topology. Six-direction
-    // replanning remains reserved for explicit non-tree topology changes.
+    // Replan only on structural changes. Logs use 26 neighbors and boxes use six.
   }
 
   cancelRegistration(contraption: PhysicsContraption): void {
@@ -817,6 +860,47 @@ export class ContraptionLifecycle {
     }
   }
 
+  useTreeItem(player: Player, contraption: PhysicsContraption, block: PhysicsContraptionBlock): void {
+    const tree = this.#contraptions.get(contraption.id);
+    if (!tree?.sourceCommitted || !contraption.isValid || tree.contraption !== contraption
+      || !this.#persistedContraptionIds.has(tree.id)
+      || contraption.getBlockAtLocalLocation(block.localLocation) !== block) return;
+    const snapshot = tree.snapshots.get(locationKey(block.localLocation));
+    const container = player.getComponent("minecraft:inventory")?.container;
+    const item = container?.getItem(player.selectedSlotIndex);
+    const action = treeItemAction(item?.typeId);
+    if (!snapshot || snapshot.typeId !== block.typeId || !container || !item
+      || !action || !acceptsTreeItem(action, block)) return;
+    const next = changeTreeBlock(action, snapshot);
+    if (!next) return;
+    const origin = subtract(snapshot.location, block.localLocation);
+    const previous = { ...snapshot };
+    const previousBlock = { ...block, visual: block.visual && { ...block.visual } };
+    const variant = createContraptionBlock(next, origin);
+    let committed = false;
+    let changed: boolean | undefined;
+    try {
+      changed = contraption.setBlockVariant(variant);
+      if (!changed) return;
+      // The attachment, topology and spatial indexes share their respective
+      // snapshot and block objects. Keep both identities across a variant edit.
+      Object.assign(snapshot, next);
+      this.#refreshTreeSnapshot(tree, system.currentTick, true, true);
+      committed = this.#writeSave();
+    } finally {
+      // A thrown collider/renderer write can leave a partially changed slot.
+      if (changed !== false && !committed) {
+        Object.assign(snapshot, previous);
+        contraption.setBlockVariant(previousBlock);
+        this.#refreshTreeSnapshot(tree, system.currentTick, true, true);
+        this.#writeSave();
+      }
+    }
+    if (!committed) return;
+    if (isFullNest(previous)) tree.fullNests?.delete(locationKey(block.localLocation));
+    finishTreeItemAction(action, player, container, item, contraption.body.localPointToWorld(block.localLocation));
+  }
+
   /** Add one whitelisted ordinary block to an existing fragment contraption. */
   placeBlockForPlayerEdit(
     _player: Player,
@@ -827,7 +911,7 @@ export class ContraptionLifecycle {
     cardinalDirection: "north" | "east" | "south" | "west"
   ): boolean {
     this.initialize();
-    if (!isSupportedOrdinaryContraptionBlock(itemStack.typeId)) return false;
+    if (itemStack.typeId !== "minecraft:chest" || !isSupportedOrdinaryContraptionBlock(itemStack.typeId)) return false;
     const tree = this.#contraptions.get(contraption.id);
     if (!tree || tree.contraption !== contraption || !contraption.isValid) return false;
     if (!tree.sourceCommitted || !this.#persistedContraptionIds.has(tree.id)) {
@@ -1048,9 +1132,10 @@ export class ContraptionLifecycle {
             runtimeRepresentation: createTreeLeafPhysicsRuntimeRepresentation(leafPhysicsPlan),
             velocity,
             visualEntityTags: [createContraptionVisualTag(childId, visualGeneration)]
-          });
+          }, contraption);
+          childContraption.inheritPoses(contraption);
           this.register(childContraption, componentSnapshots, sourceOrigin, {
-            chestStorages,
+            chestStorages: chestStorages.map(binding => this.#chestStorage!.prepareReplacementBinding(tree.id, binding)),
             deferPersistence: true,
             detachedAttachments: index === 0 ? remainingDetachedAttachments : undefined,
             initialSleepTicks,
@@ -1103,6 +1188,12 @@ export class ContraptionLifecycle {
 
     this.#contraptions.delete(contraption.id);
     this.#clearPendingCollisionState(contraption.id);
+    this.#untrackContraptionVisuals(contraption);
+    for (const staged of stagedTrees) {
+      if (!staged.contraption.commitSplitVisuals(contraption)) continue;
+      this.#refreshContraptionVisualTracking(staged.contraption);
+      this.#refreshTreeSnapshot(staged, system.currentTick, true);
+    }
     const storageReplacements: ContraptionChestStorageReplacement[] = stagedTrees.map(staged => ({
       contraption: staged.contraption,
       bindings: [...staged.chestStorages.values()],
@@ -1118,18 +1209,16 @@ export class ContraptionLifecycle {
       this.#requireChestStorageController([...tree.chestStorages.values()]);
       this.#chestStorage!.replaceContraptionStorages(tree.id, contraption, storageReplacements);
     }
-    this.#settleChestStorages(
+    if (removedChestStorages.length) this.#chestStorage!.settleRemovedStorages(
       tree.id,
       removedChestStorages,
       dimension,
       localLocation => body.localPointToWorld(localLocation)
     );
-    this.#untrackContraptionVisuals(contraption);
-    contraption.remove();
-    this.#onContraptionReplaced?.(
-      contraption,
-      stagedTrees.map(staged => staged.contraption)
-    );
+    const children = stagedTrees.map(staged => staged.contraption);
+    this.#onContraptionReplaced?.(contraption, children);
+    if (children.length) contraption.retireAfterSplit(children);
+    else contraption.remove();
     return stagedTrees;
   }
 
@@ -1229,7 +1318,7 @@ export class ContraptionLifecycle {
     topologyIndex.markCanonicalSingleComponent();
     this.#refreshContraptionVisualTracking(tree.contraption);
     this.#applyTreeAttachmentStateUpdates(tree, attachmentStateUpdates);
-    this.#settleChestStorages(
+    if (removedChestStorages.length) this.#chestStorage!.settleRemovedStorages(
       tree.id,
       removedChestStorages,
       tree.contraption.body.dimension.dimension,
@@ -1241,6 +1330,7 @@ export class ContraptionLifecycle {
       const key = locationKey(removedBlock.localLocation);
       tree.logs.delete(key);
       tree.fragileAttachments.delete(key);
+      tree.fullNests?.delete(key);
       const leaf = tree.leaves.get(key);
       if (leaf) {
         tree.leaves.delete(key);
@@ -1332,6 +1422,7 @@ export class ContraptionLifecycle {
         foliageTint,
         { kind: "destruct", profile: BLOCK_BREAK_PARTICLE_PROFILE }
       );
+      if (mineOccupiedNest(dimension, effect.snapshot, effect.position, effect.tool)) continue;
       spawnPermutationDrops(dimension, effect.snapshot, effect.position, effect.tool);
       spawnBeeNestBees(dimension, effect.snapshot, effect.position, undefined, new Set());
     }
@@ -1453,7 +1544,8 @@ export class ContraptionLifecycle {
 
     const tree = this.#contraptions.get(event.body.id);
     if (!tree) return worldHit?.typeId;
-    this.#queueTreeLogImpact(tree, representative.impactSpeed, representative.point);
+    // A slower tip strike can do more damage than a fast contact near the trunk.
+    for (const hit of hits) this.#queueTreeLogImpact(tree, hit.impactSpeed, hit.point);
     let representativeTreeHit: PhysicsContraptionBlock | undefined;
     let decayHit: { block: PhysicsContraptionBlock; hit: IndexedWorldSensorHit } | undefined;
     for (const hit of strongestByCollisionTag.values()) {
@@ -1580,7 +1672,17 @@ export class ContraptionLifecycle {
   }
 
   tick(currentTick: number): void {
-    this.initialize();
+    if (!this.#initialized || this.#unreadableIds.size) {
+      if (currentTick >= this.#retryReadAt) {
+        this.#retryReadAt = currentTick + RESTORE_RETRY_TICKS;
+        if (!this.#initialized) this.initialize();
+        else {
+          for (const id of [...this.#unreadableIds]) this.#readTree(id);
+          if (!this.#unreadableIds.size) this.#chestStorage?.recheckOrphans();
+        }
+      }
+      if (!this.#initialized) return;
+    }
     const players = this.#crossDomain ? world.getAllPlayers() : [];
     if (this.#crossDomain) this.#reconcileLoadedVisuals(players, currentTick);
     this.#collisionEffectKeys.clear();
@@ -1657,6 +1759,7 @@ export class ContraptionLifecycle {
       if (integrityFailureReason) {
         this.#settleTree(tree);
         this.#contraptions.delete(id);
+        if (this.#restoreRetryAfterTick.has(tree.id)) continue;
         throw new Error(
           `Contraption ${tree.id} (runtime ${id}) settled after ${integrityFailureReason}.`
         );
@@ -1667,6 +1770,9 @@ export class ContraptionLifecycle {
         continue;
       }
       if (lavaExposure === "pending") continue;
+      if (tree.sourceCommitted && tree.fullNests?.size && (currentTick + id) % HONEY_DRIP_INTERVAL_TICKS === 0) {
+        dripHoney(tree.contraption, tree.fullNests);
+      }
       activeTrees.push({ lavaExposure, tree });
     }
 
@@ -1861,13 +1967,11 @@ export class ContraptionLifecycle {
     const soundLocation = { ...tree.contraption.body.location };
     const blockCount = tree.contraption.blocks.length;
     const foliageTint = tree.contraption.foliageTint;
-    this.#settleChestStorages(
-      tree.id,
-      [...tree.chestStorages.values()],
-      dimension,
-      localLocation => tree.contraption.body.localPointToWorld(localLocation)
-    );
+    if (!this.#settleTerminalChests(tree, dimension)) return true;
     tree.chestStorages.clear();
+    for (const [key, snapshot] of tree.snapshots) {
+      if (snapshot.nestStructure) releaseNest(dimension, snapshot, tree.contraption.body.localPointToWorld(parseLocationKey(key)));
+    }
     this.#untrackContraptionVisuals(tree.contraption);
     try {
       tree.contraption.remove();
@@ -1926,6 +2030,20 @@ export class ContraptionLifecycle {
     return this.#settleTree(tree);
   }
 
+  /** Called only after pendingSettlement or pendingLavaDestruction is durable.
+   * Retire the live body but keep the claims and retry from that exact record. */
+  #settleTerminalChests(tree: ContraptionState, dimension: Dimension): boolean {
+    if (!tree.chestStorages.size) return true;
+    const { contraption } = tree;
+    if (this.#settleChestStorages(tree.id, [...tree.chestStorages.values()], dimension,
+      cell => contraption.body.localPointToWorld(cell))) return true;
+    this.#chestStorage!.rollbackContraptionBinding(tree.id, contraption);
+    this.#untrackContraptionVisuals(contraption);
+    contraption.remove();
+    this.#clearPendingCollisionState(contraption.id);
+    return false;
+  }
+
   #settleTree(tree: ContraptionState): boolean {
     const dimension = tree.contraption.body.dimension.dimension;
     this.#cancelDetachedAttachmentSettlement(tree.id);
@@ -1958,12 +2076,7 @@ export class ContraptionLifecycle {
     if (!this.#writeSave()) {
       throw new Error(`Could not persist pending settlement for contraption ${tree.id}.`);
     }
-    this.#settleChestStorages(
-      tree.id,
-      [...tree.chestStorages.values()],
-      dimension,
-      localLocation => tree.contraption.body.localPointToWorld(localLocation)
-    );
+    if (!this.#settleTerminalChests(tree, dimension)) return true;
     if (tree.chestStorages.size > 0) {
       tree.chestStorages.clear();
       saved.chestStorages = [];
@@ -2088,6 +2201,19 @@ export class ContraptionLifecycle {
         continue;
       }
       this.#restoreRetryAfterTick.delete(saved.id);
+      if (saved.pendingLavaDestruction) {
+        try {
+          if (!this.#settleChestStorages(saved.id, saved.chestStorages, dimension,
+            cell => savedLocalPointToWorld(saved, cell), currentTick)) continue;
+          for (const entry of saved.snapshots) {
+            if (entry.snapshot.nestStructure) releaseNest(dimension, entry.snapshot, savedLocalPointToWorld(saved, entry.localLocation));
+          }
+          this.#deleteTreeRecord(saved.id);
+        } catch {
+          this.#restoreRetryAfterTick.set(saved.id, currentTick + RESTORE_RETRY_TICKS);
+        }
+        continue;
+      }
       const preparedResolution = this.#resolvePreparedSource(saved, dimension);
       if (preparedResolution === "wait") {
         this.#restoreRetryAfterTick.set(saved.id, currentTick + RESTORE_RETRY_TICKS);
@@ -2104,7 +2230,7 @@ export class ContraptionLifecycle {
       }
       if (pendingLogBreakResolution === "deleted") continue;
       if (preparedResolution === "settle" || saved.pendingSettlement) {
-        this.#queueSavedSettlement(saved, dimension);
+        this.#queueSavedSettlement(saved, dimension, currentTick);
         continue;
       }
 
@@ -2325,6 +2451,15 @@ export class ContraptionLifecycle {
         else if (block.isAir) airKeys.add(key);
         else conflictingKeys.add(key);
       }
+      // Discard copies only after the entire source is readable. On failure
+      // retain the preparation for retry; never release a second set of bees.
+      if (!airKeys.size || conflictingKeys.size) {
+        for (const entry of sourceEntries) {
+          if (!entry.snapshot.nestStructure) continue;
+          if (airKeys.size && !conflictingKeys.has(locationKey(entry.localLocation))) continue;
+          if (!discardPreparedNest(entry.snapshot)) return "wait";
+        }
+      }
     } catch {
       return "wait";
     }
@@ -2375,17 +2510,19 @@ export class ContraptionLifecycle {
 
   #queueSavedSettlement(
     saved: SerializedContraption,
-    dimension: Dimension
+    dimension: Dimension,
+    currentTick: number
   ): void {
     if (this.#pendingSettlements.has(saved.id)) return;
     const wasPending = saved.pendingSettlement === true;
     if (saved.chestStorages.length > 0) {
-      this.#settleChestStorages(
+      if (!this.#settleChestStorages(
         saved.id,
         saved.chestStorages,
         dimension,
-        localLocation => savedLocalPointToWorld(saved, localLocation)
-      );
+        localLocation => savedLocalPointToWorld(saved, localLocation),
+        currentTick
+      )) return;
       saved.chestStorages = [];
       this.#dirtyContraptionStructures.add(saved.id);
       if (!this.#writeSave()) {
@@ -2457,12 +2594,15 @@ export class ContraptionLifecycle {
       if (snapshot.kind === "log") logs.set(key, parseLocationKey(key));
     }
     const fragileAttachments = new Map<string, FallenFragileBlock>();
+    let fullNests: Map<string, Vector3> | undefined;
     for (const [key, snapshot] of snapshots) {
       const impactSpeed = getContraptionFragileImpactSpeed(snapshot);
       if (impactSpeed === undefined || snapshot.kind === "leaf") continue;
+      const localLocation = parseLocationKey(key);
+      if (isFullNest(snapshot)) (fullNests ??= new Map()).set(key, localLocation);
       fragileAttachments.set(key, {
         fragileImpactSpeed: impactSpeed,
-        localLocation: parseLocationKey(key),
+        localLocation,
         snapshot
       });
     }
@@ -2482,6 +2622,7 @@ export class ContraptionLifecycle {
       })),
       editJournalSequence: saved.editJournalSequence,
       fragileAttachments,
+      fullNests,
       fragileProbeCursor: Math.max(0, Math.floor(saved.fragileProbeCursor)),
       id: saved.id,
       lastSafeBounds: contraption.body.getAabb(),
@@ -2572,7 +2713,7 @@ export class ContraptionLifecycle {
           snapshot: cloneSnapshot(snapshot)
         })),
       velocity: { ...body.velocity },
-      visualEntityIds: [...tree.contraption.visualEntityIds],
+      visualEntityIds: [...tree.contraption.savedVisualEntityIds],
       visualGeneration: tree.visualGeneration,
       worldLeafProbeCursor: tree.worldLeafProbeCursor
     };
@@ -2677,6 +2818,7 @@ export class ContraptionLifecycle {
   }
 
   #writeSave(requiredNewIds?: ReadonlySet<string>): boolean {
+    if (!this.#initialized) return false;
     // A journaled state revision cannot overtake its base structure. Any caller
     // that needs a state write also compacts the materialized structure first.
     for (const id of this.#dirtyContraptionStates) {
@@ -2715,6 +2857,8 @@ export class ContraptionLifecycle {
         }
       }
     }
+
+    if (durableIds.size !== dirtyIds.size) return false;
 
     // The manifest is the transaction commit point. A structural replacement
     // cannot publish only a subset of its required child records.
@@ -3094,7 +3238,7 @@ export class ContraptionLifecycle {
     let id: string;
     do {
       id = `${Date.now().toString(36)}_${system.currentTick.toString(36)}_${(this.#nextContraptionId++).toString(36)}`;
-    } while (this.#savedContraptions.has(id));
+    } while (this.#savedContraptions.has(id) || this.#persistedContraptionIds.has(id));
     return id;
   }
 
@@ -3651,6 +3795,7 @@ export class ContraptionLifecycle {
       breakSoundTypeIds.push(fragile.snapshot.typeId);
       if (fragile.snapshot.kind === "log") tree.logs.delete(key);
       tree.fragileAttachments.delete(key);
+      tree.fullNests?.delete(key);
       const leaf = tree.leaves.get(key);
       if (leaf) {
         tree.leaves.delete(key);
@@ -3895,11 +4040,30 @@ export class ContraptionLifecycle {
     ownerId: string,
     bindings: readonly ContraptionChestStorageBinding[],
     dimension: Dimension,
-    resolveLocation: (localLocation: Vector3) => Vector3
-  ): void {
-    if (bindings.length === 0) return;
+    resolveLocation: (localLocation: Vector3) => Vector3,
+    currentTick = system.currentTick
+  ): boolean {
+    if (bindings.length === 0) return true;
     this.#requireChestStorageController(bindings);
-    this.#chestStorage!.settleStorages(ownerId, bindings, dimension, resolveLocation);
+    try {
+      this.#chestStorage!.settleStorages(ownerId, bindings, dimension, resolveLocation);
+      return true;
+    } catch (error) {
+      const saved = this.#savedContraptions.get(ownerId);
+      if (!this.#chestStorage!.isSettlementPending(error)
+        || !(saved?.pendingSettlement || saved?.pendingLavaDestruction)) throw error;
+      // A native death is irreversible. Keep only outstanding claims in the
+      // terminal record so a reload does not wait forever for a retired entity.
+      if (error.completed.size) {
+        const remaining = saved.chestStorages.filter(binding => !error.completed.has(binding.storageId));
+        if (remaining.length !== saved.chestStorages.length) {
+          saved.chestStorages = remaining;
+          this.#dirtyContraptionStructures.add(ownerId);
+        }
+      }
+      this.#restoreRetryAfterTick.set(ownerId, currentTick + RESTORE_RETRY_TICKS);
+      return false;
+    }
   }
 }
 
@@ -3929,9 +4093,10 @@ function createChestStorageMap(
     }
     const key = locationKey(binding.localLocation);
     if (result.has(key)) throw new RangeError(`Duplicate chest storage location ${key}.`);
-    if (!storageIds.add(binding.storageId)) {
+    if (storageIds.has(binding.storageId)) {
       throw new RangeError(`Duplicate chest storage ID ${binding.storageId}.`);
     }
+    storageIds.add(binding.storageId);
     result.set(key, cloneChestStorageBinding(binding));
   }
   return result;
@@ -3967,7 +4132,7 @@ function updateSerializedContraptionState(
     sleeping: body.isSleeping,
     sourceCommitted: tree.sourceCommitted,
     velocity: { ...body.velocity },
-    visualEntityIds: [...tree.contraption.visualEntityIds],
+    visualEntityIds: [...tree.contraption.savedVisualEntityIds],
     visualGeneration: tree.visualGeneration,
     worldLeafProbeCursor: tree.worldLeafProbeCursor
   };

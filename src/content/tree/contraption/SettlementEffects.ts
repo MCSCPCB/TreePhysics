@@ -1,3 +1,4 @@
+import { releaseNest } from "./Nest";
 // Settlement side effects for contraptions: loot drops, bee spawns, break
 // particles, and the tag-based deduplication that keeps recovered settlements
 // idempotent. Split from contraption-lifecycle.ts because these batched world
@@ -26,8 +27,6 @@ const DROP_MERGE_ITEM_THRESHOLD = 16;
 const FINAL_SETTLEMENT_POSITIONAL_OPERATION_LIMIT = 64;
 const FINAL_SETTLEMENT_MAX_CENTRALIZED_PARTICLES = 32;
 const DETACHED_ATTACHMENT_MAX_PARTICLES = 32;
-const BEE_NEST_TYPE_ID = "minecraft:bee_nest";
-const BEE_ENTITY_TYPE_ID = "minecraft:bee";
 
 export interface PendingSettlementOperation {
   readonly key: string;
@@ -119,18 +118,7 @@ export function spawnBeeNestBees(
   tagPrefix?: string,
   existingTags: ReadonlySet<string> = new Set()
 ): void {
-  if (snapshot.typeId !== BEE_NEST_TYPE_ID) return;
-  const count = getBeeNestSpawnCount(snapshot.states.honey_level);
-  for (let index = 0; index < count; index++) {
-    try {
-      const tag = tagPrefix ? `${tagPrefix}_bee_${index}` : undefined;
-      if (tag && existingTags.has(tag)) continue;
-      const entity = dimension.spawnEntity(BEE_ENTITY_TYPE_ID, location);
-      if (tag) entity.addTag(tag);
-    } catch {
-      // Bee spawning must not undo the nest break or its drops.
-    }
-  }
+  releaseNest(dimension, snapshot, location);
 }
 
 export function appendDetachedAttachmentOperations(
@@ -375,11 +363,4 @@ export function getSettlementTagsForOperations(
   };
   const maxDistance = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2 + 4;
   return getNearbySettlementTags(dimension, location, prefix, maxDistance);
-}
-
-function getBeeNestSpawnCount(honeyLevel: unknown): number {
-  const numeric = Number(honeyLevel);
-  if (!Number.isFinite(numeric)) return 0;
-  const level = Math.max(0, Math.min(5, Math.floor(numeric)));
-  return Math.min(3, Math.ceil(level / 2));
 }

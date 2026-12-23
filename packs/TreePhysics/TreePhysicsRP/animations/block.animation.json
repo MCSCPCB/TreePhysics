@@ -14,6 +14,7 @@
           "rotation": [0, 0, "-v.roll"]
         },
         "yaw": {
+          "position": ["v.tp_on ? ((v.tp_bx-v.tp_car_x)+v.tp_x+(v.tp_car_x-v.tp_from_x)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_by-v.tp_car_y)+v.tp_y+(v.tp_car_y-v.tp_from_y)*v.tp_lag)*16 : 0","v.tp_on ? ((v.tp_bz-v.tp_car_z)+v.tp_z+(v.tp_car_z-v.tp_from_z)*v.tp_lag)*-16 : 0"],
           "rotation": [0, "-v.yaw", 0]
         },
         "local_offset": {

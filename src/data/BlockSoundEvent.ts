@@ -722,6 +722,20 @@ export const VANILLA_BLOCK_BREAK_SOUND_EVENTS: readonly GeneratedBlockSoundEvent
     0.8,
     1,
     1
+  ],
+  [
+    "block.poplar_leaves.break",
+    1.2,
+    1.2,
+    0.8,
+    0.8
+  ],
+  [
+    "block.shelf_mushroom.break",
+    1.2,
+    1.2,
+    0.8,
+    0.8
   ]
 ];
 
@@ -1883,7 +1897,15 @@ export const VANILLA_BLOCK_BREAK_SOUND_EVENT_INDICES: Readonly<Record<string, nu
   "minecraft:yellow_stained_glass_pane": 16,
   "minecraft:yellow_terracotta": 5,
   "minecraft:yellow_wool": 19,
-  "minecraft:zombie_head": 5
+  "minecraft:zombie_head": 5,
+  "minecraft:poplar_log": 0,
+  "minecraft:poplar_wood": 0,
+  "minecraft:stripped_poplar_log": 0,
+  "minecraft:stripped_poplar_wood": 0,
+  "minecraft:red_poplar_leaves": 103,
+  "minecraft:orange_poplar_leaves": 103,
+  "minecraft:yellow_poplar_leaves": 103,
+  "minecraft:shelf_mushroom": 104
 };
 
 export const VANILLA_BLOCK_PLACE_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -2624,6 +2646,20 @@ export const VANILLA_BLOCK_PLACE_SOUND_EVENTS: readonly GeneratedBlockSoundEvent
   ],
   [
     "place.wet_sponge",
+    0.8,
+    0.8,
+    1,
+    1
+  ],
+  [
+    "block.poplar_leaves.place",
+    0.8,
+    0.8,
+    1,
+    1
+  ],
+  [
+    "block.shelf_mushroom.place",
     0.8,
     0.8,
     1,
@@ -3789,7 +3825,15 @@ export const VANILLA_BLOCK_PLACE_SOUND_EVENT_INDICES: Readonly<Record<string, nu
   "minecraft:yellow_stained_glass_pane": 5,
   "minecraft:yellow_terracotta": 5,
   "minecraft:yellow_wool": 19,
-  "minecraft:zombie_head": 5
+  "minecraft:zombie_head": 5,
+  "minecraft:poplar_log": 0,
+  "minecraft:poplar_wood": 0,
+  "minecraft:stripped_poplar_log": 0,
+  "minecraft:stripped_poplar_wood": 0,
+  "minecraft:red_poplar_leaves": 106,
+  "minecraft:orange_poplar_leaves": 106,
+  "minecraft:yellow_poplar_leaves": 106,
+  "minecraft:shelf_mushroom": 107
 };
 
 export const VANILLA_TREE_HIT_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -3869,6 +3913,13 @@ export const VANILLA_TREE_HIT_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] 
     0.5,
     0.3,
     0.3
+  ],
+  [
+    "block.poplar_leaves.hit",
+    0.8,
+    0.8,
+    1,
+    1
   ]
 ];
 
@@ -3933,7 +3984,14 @@ export const VANILLA_TREE_HIT_SOUND_EVENT_INDICES: Readonly<Record<string, numbe
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11
 };
 
 export const VANILLA_TREE_STEP_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -4013,6 +4071,20 @@ export const VANILLA_TREE_STEP_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[]
     1,
     0.3,
     0.3
+  ],
+  [
+    "block.poplar_leaves.step",
+    1,
+    1,
+    0.3,
+    0.3
+  ],
+  [
+    "block.shelf_mushroom.step",
+    1,
+    1,
+    0.3,
+    0.3
   ]
 ];
 
@@ -4077,7 +4149,15 @@ export const VANILLA_TREE_STEP_SOUND_EVENT_INDICES: Readonly<Record<string, numb
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 
 export const VANILLA_TREE_JUMP_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -4157,6 +4237,20 @@ export const VANILLA_TREE_JUMP_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[]
     1,
     0.12,
     0.12
+  ],
+  [
+    "block.poplar_leaves.jump",
+    1,
+    1,
+    0.4,
+    0.4
+  ],
+  [
+    "block.shelf_mushroom.jump",
+    1,
+    1,
+    0.4,
+    0.4
   ]
 ];
 
@@ -4221,7 +4315,15 @@ export const VANILLA_TREE_JUMP_SOUND_EVENT_INDICES: Readonly<Record<string, numb
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 
 export const VANILLA_TREE_LAND_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -4301,6 +4403,20 @@ export const VANILLA_TREE_LAND_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[]
     1,
     0.22,
     0.22
+  ],
+  [
+    "block.poplar_leaves.land",
+    1,
+    1,
+    0.4,
+    0.4
+  ],
+  [
+    "block.shelf_mushroom.land",
+    1,
+    1,
+    0.4,
+    0.4
   ]
 ];
 
@@ -4365,7 +4481,15 @@ export const VANILLA_TREE_LAND_SOUND_EVENT_INDICES: Readonly<Record<string, numb
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 
 export const VANILLA_TREE_FALL_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[] = [
@@ -4445,6 +4569,20 @@ export const VANILLA_TREE_FALL_SOUND_EVENTS: readonly GeneratedBlockSoundEvent[]
     1,
     0.4,
     0.4
+  ],
+  [
+    "block.poplar_leaves.fall",
+    0.75,
+    0.75,
+    1,
+    1
+  ],
+  [
+    "block.shelf_mushroom.fall",
+    0.75,
+    0.75,
+    1,
+    1
   ]
 ];
 
@@ -4509,5 +4647,13 @@ export const VANILLA_TREE_FALL_SOUND_EVENT_INDICES: Readonly<Record<string, numb
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };

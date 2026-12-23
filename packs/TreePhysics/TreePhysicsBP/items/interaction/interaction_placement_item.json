@@ -1,0 +1,16 @@
+{
+  "format_version": "1.26.0",
+  "minecraft:item": {
+    "description": {
+      "identifier": "treephysics:interaction_placement_item"
+    },
+    "components": {
+      "minecraft:block_placer": {
+        "block": "treephysics:interaction_placement_carrier"
+      },
+      "minecraft:display_name": {
+        "value": "item.treephysics:interaction_placement_item.name"
+      }
+    }
+  }
+}

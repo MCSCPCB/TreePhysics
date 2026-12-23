@@ -787,6 +787,12 @@ function resolveCocoaBoxes(block: BlockCollisionShapeSource): readonly BlockColl
   return rotateBoxesY([boxByAge], getDirectionQuarterTurns(getNumberState(block, "direction", 0)));
 }
 
+function resolveShelfMushroomBoxes(block: BlockCollisionShapeSource): readonly BlockCollisionBoxShapeDefinition[] {
+  const large = getFirstNumberState(block, ["growth", "minecraft:growth"], 0) === 1;
+  const box = large ? modelBox(1, 4, 6, 15, 11, 16) : modelBox(3, 4, 9, 13, 11, 16);
+  return rotateBoxesY([box], getCardinalDirectionQuarterTurns(block) + 2);
+}
+
 function resolveBigDripleafShape(block: BlockCollisionShapeSource): BlockCollisionShape {
   const isHead = getPermutationState(block, "big_dripleaf_head") ??
     getPermutationState(block, "minecraft:big_dripleaf_head");
@@ -1085,6 +1091,7 @@ function isNoCollisionTypeName(typeName: string): boolean {
     typeName === "flowering_azalea_leaves" ||
     typeName === "chorus_flower" ||
     typeName === "chorus_flower_dead" ||
+    typeName === "shelf_mushroom" ||
     typeName === "mangrove_roots" ||
     typeName === "muddy_mangrove_roots"
   ) {
@@ -1580,6 +1587,7 @@ export {
   resolveCandleShape,
   resolveChorusPlantBoxes,
   resolveCocoaBoxes,
+  resolveShelfMushroomBoxes,
   resolveComposterBoxes,
   resolveDoorBoxes,
   resolveEndPortalFrameShape,

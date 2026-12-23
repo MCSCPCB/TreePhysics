@@ -15,7 +15,11 @@
             "Texture.side_mangrove",
             "Texture.side_pale_oak",
             "Texture.side_azalea",
-            "Texture.side_flowering_azalea"
+            "Texture.side_flowering_azalea",
+            "Texture.side_poplar",
+            "Texture.side_red_poplar",
+            "Texture.side_orange_poplar",
+            "Texture.side_yellow_poplar"
           ]
         }
       },
@@ -637,7 +641,11 @@
             "Texture.top_mangrove",
             "Texture.top_pale_oak",
             "Texture.top_azalea",
-            "Texture.top_flowering_azalea"
+            "Texture.top_flowering_azalea",
+            "Texture.top_poplar",
+            "Texture.top_red_poplar",
+            "Texture.top_orange_poplar",
+            "Texture.top_yellow_poplar"
           ],
           "Array.log_side": [
             "Texture.side_oak",
@@ -650,7 +658,11 @@
             "Texture.side_mangrove",
             "Texture.side_pale_oak",
             "Texture.side_azalea",
-            "Texture.side_flowering_azalea"
+            "Texture.side_flowering_azalea",
+            "Texture.side_poplar",
+            "Texture.side_red_poplar",
+            "Texture.side_orange_poplar",
+            "Texture.side_yellow_poplar"
           ]
         }
       },
@@ -1272,7 +1284,11 @@
             "Texture.stripped_side_mangrove",
             "Texture.stripped_side_pale_oak",
             "Texture.stripped_side_azalea",
-            "Texture.stripped_side_flowering_azalea"
+            "Texture.stripped_side_flowering_azalea",
+            "Texture.stripped_side_poplar",
+            "Texture.stripped_side_red_poplar",
+            "Texture.stripped_side_orange_poplar",
+            "Texture.stripped_side_yellow_poplar"
           ]
         }
       },
@@ -1894,7 +1910,11 @@
             "Texture.stripped_top_mangrove",
             "Texture.stripped_top_pale_oak",
             "Texture.stripped_top_azalea",
-            "Texture.stripped_top_flowering_azalea"
+            "Texture.stripped_top_flowering_azalea",
+            "Texture.stripped_top_poplar",
+            "Texture.stripped_top_red_poplar",
+            "Texture.stripped_top_orange_poplar",
+            "Texture.stripped_top_yellow_poplar"
           ],
           "Array.stripped_log_side": [
             "Texture.stripped_side_oak",
@@ -1907,7 +1927,11 @@
             "Texture.stripped_side_mangrove",
             "Texture.stripped_side_pale_oak",
             "Texture.stripped_side_azalea",
-            "Texture.stripped_side_flowering_azalea"
+            "Texture.stripped_side_flowering_azalea",
+            "Texture.stripped_side_poplar",
+            "Texture.stripped_side_red_poplar",
+            "Texture.stripped_side_orange_poplar",
+            "Texture.stripped_side_yellow_poplar"
           ]
         }
       },

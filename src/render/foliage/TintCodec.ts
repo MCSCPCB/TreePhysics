@@ -133,6 +133,7 @@ function fragmentColormapKind(fragment: PackedFragment, biomeKind: number): numb
     if (family === "spruce") return FOLIAGE_COLORMAP_EVERGREEN;
     if (family === "birch") return FOLIAGE_COLORMAP_BIRCH;
     if (family === "cherry" || family === "pale_oak" || family === "azalea" || family === "flowering_azalea") return FOLIAGE_COLORMAP_DISABLED;
+    if (family === "red_poplar" || family === "orange_poplar" || family === "yellow_poplar") return FOLIAGE_COLORMAP_DISABLED;
     return biomeKind;
   }
   if (fragment.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID) {

@@ -5,7 +5,7 @@ import type { ContraptionRenderBody } from "@src/render/contraption/shared/Rende
 
 export const VISUAL_POSITION_WRITE_THRESHOLD = 1 / 1024;
 export const VISUAL_ROTATION_WRITE_THRESHOLD_DEGREES = 0.05;
-const RIDER_ATTACHMENT_TIMEOUT_TICKS = 20;
+export const RIDER_ATTACHMENT_TIMEOUT_TICKS = 20;
 
 type ContraptionRiderKind = "persistent" | "visual";
 

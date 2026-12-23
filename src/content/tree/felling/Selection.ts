@@ -17,6 +17,7 @@ import {
   NEIGHBOR_OFFSETS
 } from "@src/utils/Neighborhood";
 import { safeGetBlock } from "@src/utils/WorldBlock";
+import { shelfMushroomHost } from "@src/content/tree/block/AttachmentSupport";
 
 const MAX_CONNECTED_LOG_SCAN_BLOCKS = 16384;
 const MAX_CONNECTED_LOG_GRAPH_DISTANCE = 96;
@@ -31,6 +32,7 @@ export interface TreeBreakComponent {
 
 export interface TreeBreakPlan {
   breakLocation: Vector3;
+  horizontalCut?: boolean;
   brokenTypeId: string;
   components: readonly TreeBreakComponent[];
   dimension: Dimension;
@@ -192,6 +194,7 @@ export function createTreeBreakPlanFromTopology(
       return { recognized: true, plan: {
         breakLocation: { ...start.location },
         brokenTypeId: start.typeId,
+        horizontalCut: ["x", "z"].includes(String(start.states.pillar_axis ?? start.states["minecraft:pillar_axis"])),
         components: [],
         dimension: brokenBlock.dimension,
         rootsToRestore: [directRoot]
@@ -258,6 +261,7 @@ export function createTreeBreakPlanFromTopology(
   return { recognized: true, plan: {
     breakLocation: { ...start.location },
     brokenTypeId: start.typeId,
+    horizontalCut: ["x", "z"].includes(String(start.states.pillar_axis ?? start.states["minecraft:pillar_axis"])),
     components: plannedComponents,
     dimension: brokenBlock.dimension,
     rootsToRestore
@@ -923,10 +927,19 @@ function collectAttachments(
   for (const block of readBlock.capturedBlocks()) {
     if (block.kind !== "attachment") continue;
     let owner: number | undefined;
-    for (const offset of NEIGHBOR_OFFSETS) {
-      const sourceOwner = sourceOwners.get(blockKey(add(block.location, offset)));
-      if (sourceOwner === undefined || (owner !== undefined && owner <= sourceOwner)) continue;
-      owner = sourceOwner;
+    if (block.typeId === "minecraft:shelf_mushroom") {
+      const host = shelfMushroomHost(block);
+      if (!host) continue;
+      owner = sourceOwners.get(blockKey(host));
+      if (owner === undefined) continue;
+      const log = readBlock(host);
+      if (log?.kind !== "log" || logFamily(log) !== "poplar") continue;
+    } else {
+      for (const offset of NEIGHBOR_OFFSETS) {
+        const sourceOwner = sourceOwners.get(blockKey(add(block.location, offset)));
+        if (sourceOwner === undefined || (owner !== undefined && owner <= sourceOwner)) continue;
+        owner = sourceOwner;
+      }
     }
     if (owner === undefined || artificialRegistry.has(dimension, block.location)) continue;
     const key = blockKey(block.location);

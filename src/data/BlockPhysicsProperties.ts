@@ -32,4 +32,8 @@ export const BLOCK_PHYSICS_PROPERTIES: Readonly<Record<string, PhysicsBlockPrope
   "minecraft:soul_sand": {"friction":1.65},
   "minecraft:soul_soil": {"friction":1.65},
   "minecraft:spruce_leaves": {"fragileImpactSpeed":0},
+  "minecraft:red_poplar_leaves": {"fragileImpactSpeed":0},
+  "minecraft:orange_poplar_leaves": {"fragileImpactSpeed":0},
+  "minecraft:yellow_poplar_leaves": {"fragileImpactSpeed":0},
+  "minecraft:shelf_mushroom": {"fragileImpactSpeed":4,"restitution":0.75},
 };

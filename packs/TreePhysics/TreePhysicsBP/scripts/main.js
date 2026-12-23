@@ -18,8 +18,8 @@ var __privateWrapper = (obj, member, setter, getter) => ({
 // src/Main.ts
 import {
   Direction,
-  system as system14,
-  world as world12
+  system as system16,
+  world as world14
 } from "@minecraft/server";
 
 // src/service/ArtificialTreeRegistry.ts
@@ -46,10 +46,12 @@ var ATTACHMENT_TYPE_IDS = /* @__PURE__ */ new Set([
   "minecraft:hanging_roots",
   "minecraft:mangrove_propagule",
   "minecraft:pale_hanging_moss",
-  "minecraft:vine"
+  "minecraft:vine",
+  "minecraft:shelf_mushroom"
 ]);
 var COLLIDING_ATTACHMENT_TYPE_IDS = /* @__PURE__ */ new Set([
-  "minecraft:bee_nest"
+  "minecraft:bee_nest",
+  "minecraft:shelf_mushroom"
 ]);
 var FRAGILE_PLANT_ATTACHMENT_TYPE_IDS = /* @__PURE__ */ new Set([
   "minecraft:hanging_roots",
@@ -74,6 +76,20 @@ var LEGACY_LEAF_ITEMS = {
   oak: "minecraft:oak_leaves",
   spruce: "minecraft:spruce_leaves"
 };
+function shelfMushroomQuarterTurns(states) {
+  switch (states["minecraft:cardinal_direction"] ?? states.cardinal_direction) {
+    case "north":
+      return 0;
+    case "east":
+      return 1;
+    case "south":
+      return 2;
+    case "west":
+      return 3;
+    default:
+      return void 0;
+  }
+}
 function captureTreeBlock(block) {
   const captured = capturePermutation(block.permutation, block.location);
   if (!captured || isVanillaTypeId(captured.typeId) || captured.kind !== "log" && captured.kind !== "leaf") return captured;
@@ -814,10 +830,10 @@ flushPending_fn = function() {
     __privateSet(this, _scheduled, false);
     return;
   }
-  const pending = __privateGet(this, _pendingByDimension);
+  const pending2 = __privateGet(this, _pendingByDimension);
   __privateSet(this, _pendingByDimension, /* @__PURE__ */ new Map());
   __privateSet(this, _scheduled, false);
-  for (const state of pending.values()) __privateMethod(this, _ContraptionExternalEffectsController_instances, flushDimension_fn).call(this, state);
+  for (const state of pending2.values()) __privateMethod(this, _ContraptionExternalEffectsController_instances, flushDimension_fn).call(this, state);
   if (__privateGet(this, _pendingByDimension).size > 0) __privateMethod(this, _ContraptionExternalEffectsController_instances, scheduleFlush_fn).call(this);
 };
 flushDimension_fn = function(state) {
@@ -1071,16 +1087,369 @@ function getImpactedBlockCentroid(locations) {
 import {
   EntityDamageCause,
   MolangVariableMap as MolangVariableMap2,
-  system as system5,
-  world as world6
+  system as system6,
+  world as world7
 } from "@minecraft/server";
 
+// src/content/tree/contraption/BlockInteraction.ts
+import { GameMode as GameMode2, ItemStack } from "@minecraft/server";
+
+// src/content/contraption/editing/Permissions.ts
+import {
+  GameMode
+} from "@minecraft/server";
+function canBreakContraptionBlock(gameMode, blockTypeId, itemIsSword, adventureCanDestroy) {
+  if (gameMode === GameMode.Spectator) return false;
+  if (gameMode === GameMode.Adventure) return blockListContains(adventureCanDestroy, blockTypeId);
+  return gameMode !== GameMode.Creative || !itemIsSword;
+}
+function canPlaceContraptionBlock(gameMode, supportBlockTypeId, adventureCanPlaceOn) {
+  if (gameMode === GameMode.Spectator) return false;
+  return gameMode !== GameMode.Adventure || blockListContains(adventureCanPlaceOn, supportBlockTypeId);
+}
+function damageSelectedToolForContraptionBreak(player, usedItem, random = Math.random) {
+  if (!usedItem || player.getGameMode() === GameMode.Creative) return "unchanged";
+  const container = requirePlayerContainer(player, " for tool durability");
+  const selectedSlot = player.selectedSlotIndex;
+  const selectedItem2 = container.getItem(selectedSlot);
+  if (!selectedItem2 || selectedItem2.typeId !== usedItem.typeId) {
+    throw new Error(`Player ${player.id}'s selected item changed before durability was applied.`);
+  }
+  const durability = selectedItem2.getComponent("minecraft:durability");
+  if (!durability || durability.unbreakable) return "unchanged";
+  const unbreakingLevel = selectedItem2.getComponent("minecraft:enchantable")?.getEnchantment("minecraft:unbreaking")?.level ?? 0;
+  if (random() * 100 >= durability.getDamageChance(unbreakingLevel)) return "unchanged";
+  if (durability.damage + 1 >= durability.maxDurability) {
+    container.setItem(selectedSlot, void 0);
+    player.playSound("random.break", { pitch: 0.9, volume: 1 });
+    return "broken";
+  }
+  durability.damage += 1;
+  container.setItem(selectedSlot, selectedItem2);
+  return "damaged";
+}
+function canPlayerBreakContraptionBlock(player, itemStack, blockTypeId) {
+  return canBreakContraptionBlock(player.getGameMode(), blockTypeId, itemStack?.hasTag("minecraft:is_sword") === true, itemStack?.getCanDestroy() ?? []);
+}
+function canPlayerPlaceContraptionBlock(player, itemStack, supportBlockTypeId) {
+  return canPlaceContraptionBlock(player.getGameMode(), supportBlockTypeId, itemStack.getCanPlaceOn());
+}
+function blockListContains(blocks, blockTypeId) {
+  const normalizedTarget = withMinecraftNamespace(blockTypeId);
+  return blocks.some((value) => withMinecraftNamespace(value) === normalizedTarget);
+}
+function withMinecraftNamespace(typeId) {
+  return typeId.includes(":") ? typeId : `minecraft:${typeId}`;
+}
+function requirePlayerContainer(player, purpose = "") {
+  const container = player.getComponent("minecraft:inventory")?.container;
+  if (!container) throw new Error(`Player ${player.id} has no inventory container${purpose}.`);
+  return container;
+}
+
+// src/content/tree/felling/Speed.ts
+var LOG_HARDNESS = 2;
+var HARVEST_DIVISOR = 30;
+var AXE_SPEEDS = {
+  "minecraft:copper_axe": 5,
+  "minecraft:diamond_axe": 8,
+  "minecraft:golden_axe": 12,
+  "minecraft:iron_axe": 6,
+  "minecraft:netherite_axe": 9,
+  "minecraft:stone_axe": 4,
+  "minecraft:wooden_axe": 2
+};
+function isVanillaAxe(typeId) {
+  return AXE_SPEEDS[typeId] !== void 0;
+}
+function getTreeFellingToolProfile(itemStack) {
+  let efficiencyLevel = 0;
+  try {
+    efficiencyLevel = itemStack?.getComponent("minecraft:enchantable")?.getEnchantment("minecraft:efficiency")?.level ?? 0;
+  } catch {
+  }
+  return {
+    efficiencyLevel: normalizeEfficiencyLevel(efficiencyLevel),
+    typeId: itemStack?.typeId
+  };
+}
+function getVanillaLogBreakTicks(profile) {
+  return getVanillaBlockBreakTicks(LOG_HARDNESS, profile);
+}
+function getVanillaBlockBreakTicks(hardness, profile) {
+  const axeSpeed = profile.typeId ? AXE_SPEEDS[profile.typeId] : void 0;
+  let speed = axeSpeed ?? 1;
+  if (axeSpeed !== void 0 && profile.efficiencyLevel > 0) {
+    speed += profile.efficiencyLevel * profile.efficiencyLevel + 1;
+  }
+  return Math.ceil(Math.max(0, hardness) * HARVEST_DIVISOR / speed);
+}
+function normalizeEfficiencyLevel(value) {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+// src/content/tree/contraption/BlockInteraction.ts
+function treeItemAction(typeId) {
+  if (!typeId) return void 0;
+  if (typeId === "minecraft:glass_bottle") return "bottle";
+  if (typeId === "minecraft:shears") return "shear";
+  if (typeId === "minecraft:bone_meal") return "grow";
+  return isVanillaAxe(typeId) ? "strip" : void 0;
+}
+var GROWTH = {
+  "minecraft:cocoa": ["age", 2],
+  "minecraft:mangrove_propagule": ["propagule_stage", 4],
+  "minecraft:shelf_mushroom": ["growth", 1]
+};
+function acceptsTreeItem(action, block) {
+  if (action === "grow") return GROWTH[block.typeId] !== void 0;
+  if (action === "strip") {
+    return block.visual?.renderer === "log_fragment" && !block.typeId.startsWith("minecraft:stripped_");
+  }
+  return block.typeId === "minecraft:bee_nest";
+}
+function changeTreeBlock(action, snapshot) {
+  const { typeId, states } = snapshot;
+  if (action === "strip") {
+    const original = visualItemTypeId(snapshot);
+    if (!/^minecraft:(?!stripped_)[a-z_]+_(log|wood)$/.test(original)) return;
+    const next = { ...states };
+    if (typeId === "minecraft:log" || typeId === "minecraft:log2") {
+      delete next.old_log_type;
+      delete next.new_log_type;
+    }
+    return { ...snapshot, typeId: original.replace("minecraft:", "minecraft:stripped_"), states: next };
+  }
+  if (typeId === "minecraft:mangrove_propagule") {
+    const hanging = states.hanging ?? states["minecraft:hanging"];
+    if (hanging !== true && hanging !== 1) return;
+  }
+  const growth = GROWTH[typeId];
+  if (action === "grow" && !growth) return;
+  if (action !== "grow" && typeId !== "minecraft:bee_nest") return;
+  const [name, maximum] = growth ?? ["honey_level", 5];
+  const key = states[name] === void 0 ? `minecraft:${name}` : name;
+  const value = states[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return;
+  if (growth ? value >= maximum : value !== maximum) return;
+  return { ...snapshot, states: { ...states, [key]: growth ? value + 1 : 0 } };
+}
+function finishTreeItemAction(action, player, container, item, location) {
+  const creative = player.getGameMode() === GameMode2.Creative;
+  const slot = player.selectedSlotIndex;
+  const dimension = player.dimension;
+  if (action === "strip" || action === "shear") {
+    damageSelectedToolForContraptionBreak(player, item);
+    if (action === "shear") dimension.spawnItem(new ItemStack("minecraft:honeycomb", 3), location);
+    dimension.playSound(action === "strip" ? "use.wood" : "block.beehive.shear", location);
+    return;
+  }
+  const replaceBottle = !creative && action === "bottle" && item.amount === 1;
+  if (!creative) {
+    if (item.amount === 1) {
+      container.setItem(slot, replaceBottle ? new ItemStack("minecraft:honey_bottle") : void 0);
+    } else {
+      item.amount--;
+      container.setItem(slot, item);
+    }
+  }
+  if (action === "grow") {
+    dimension.playSound("item.bone_meal.use", location, { pitch: 0.9 + Math.random() * 0.2 });
+    try {
+      dimension.spawnParticle("minecraft:crop_growth_emitter", location);
+    } catch {
+    }
+    return;
+  }
+  if (!replaceBottle && !(creative && hasHoneyBottle(container))) {
+    const extra = container.addItem(new ItemStack("minecraft:honey_bottle"));
+    if (extra) dimension.spawnItem(extra, location);
+  }
+  dimension.playSound("bottle.fill", location);
+}
+function hasHoneyBottle(container) {
+  for (let i = 0; i < container.size; i++) {
+    if (container.getItem(i)?.typeId === "minecraft:honey_bottle") return true;
+  }
+  return false;
+}
+
+// src/content/tree/contraption/Nest.ts
+import { system as system2, world as world3 } from "@minecraft/server";
+var NEST = "minecraft:bee_nest";
+var PREFIX = "treephysics:nest_";
+var pending = /* @__PURE__ */ new Set();
+var sequence = 0;
+function honeyLevel(snapshot) {
+  return Number(snapshot.states.honey_level ?? snapshot.states["minecraft:honey_level"] ?? 0);
+}
+function isFullNest(snapshot) {
+  return snapshot.typeId === NEST && honeyLevel(snapshot) === 5;
+}
+function dripHoney(contraption, nests) {
+  const dimension = contraption.body.dimension.dimension;
+  for (const { x, y, z } of nests.values()) {
+    if (Math.random() < 0.3) continue;
+    const below = contraption.getBlockAtLocalLocation({ x, y: y - 1, z });
+    if (below?.collisionShape === "full" && below.collisionResponse !== false) continue;
+    const point = contraption.displayPoint({
+      x: x + Math.random() * 0.8 - 0.4,
+      y: y - 0.55,
+      z: z + Math.random() * 0.8 - 0.4
+    });
+    try {
+      dimension.spawnParticle("minecraft:honey_drip_particle", point);
+    } catch {
+    }
+  }
+}
+function captureNest(dimension, snapshot) {
+  const id = `${PREFIX}${Date.now().toString(36)}_${(sequence++).toString(36)}`;
+  world3.structureManager.createFromWorld(
+    id,
+    dimension,
+    snapshot.location,
+    snapshot.location,
+    { includeEntities: false, includeBlocks: true }
+  );
+  snapshot.nestStructure = id;
+}
+function discardNest(snapshot) {
+  const id = snapshot.nestStructure;
+  if (!id?.startsWith(PREFIX)) return true;
+  if (!world3.structureManager.delete(id) && world3.structureManager.get(id)) return false;
+  delete snapshot.nestStructure;
+  return true;
+}
+function discardPreparedNest(snapshot) {
+  const id = snapshot.nestStructure;
+  if (snapshot.typeId !== NEST || !id?.startsWith(PREFIX) || pending.has(id) || world3.getDynamicProperty(`${id}_release`) !== void 0) return true;
+  return discardNest(snapshot);
+}
+function restoreNest(dimension, snapshot) {
+  const id = snapshot.nestStructure;
+  if (!id?.startsWith(PREFIX) || !world3.structureManager.get(id)) return false;
+  world3.structureManager.place(id, dimension, snapshot.location, { includeEntities: false });
+  return true;
+}
+function resumeNestReleases() {
+  for (const id of world3.structureManager.getWorldStructureIds()) {
+    if (!id.startsWith(PREFIX) || pending.has(id)) continue;
+    const raw = world3.getDynamicProperty(`${id}_release`);
+    if (typeof raw !== "string") continue;
+    try {
+      const job = JSON.parse(raw);
+      if (![job.origin.x, job.origin.y, job.origin.z, job.honey].every(Number.isSafeInteger) || job.honey < 0 || job.honey > 5) continue;
+      if (job.silkDrop && ![job.silkDrop.x, job.silkDrop.y, job.silkDrop.z].every(Number.isFinite)) continue;
+      retryRelease(world3.getDimension(job.dimensionId), id, job, true);
+    } catch {
+    }
+  }
+}
+function releaseNest(dimension, snapshot, point, silk = false) {
+  const id = snapshot.nestStructure;
+  if (snapshot.typeId !== NEST || !id?.startsWith(PREFIX) || pending.has(id)) return;
+  const origin = { x: Math.floor(point.x), y: Math.floor(point.y), z: Math.floor(point.z) };
+  retryRelease(dimension, id, {
+    dimensionId: dimension.id,
+    origin,
+    honey: honeyLevel(snapshot),
+    silkDrop: silk ? { ...point } : void 0
+  }, false);
+}
+function mineOccupiedNest(dimension, snapshot, point, tool) {
+  if (snapshot.typeId !== NEST || !snapshot.nestStructure?.startsWith(PREFIX) || !tool?.getComponent("minecraft:enchantable")?.getEnchantment("minecraft:silk_touch")) return false;
+  releaseNest(dimension, snapshot, point, true);
+  return true;
+}
+function applyHoney(hive, honey) {
+  if (hive.permutation.getState("honey_level") !== honey) {
+    hive.setPermutation(hive.permutation.withState("honey_level", honey));
+  }
+}
+function dropOccupiedNest(dimension, hive, honey, point) {
+  let item;
+  try {
+    applyHoney(hive, honey);
+    item = hive.getItemStack(1, true);
+  } catch {
+  }
+  try {
+    hive.setType("minecraft:air");
+  } catch {
+    return true;
+  }
+  if (item?.typeId !== NEST) return false;
+  try {
+    dimension.spawnItem(item, point);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function retryRelease(dimension, id, job, saved) {
+  const { origin, honey } = job;
+  const key = `${id}_release`;
+  function release() {
+    if (!world3.structureManager.get(id)) return true;
+    if (!dimension.isChunkLoaded(origin)) return false;
+    for (let radius = 0; radius <= 2; radius++) {
+      for (let dx = -radius; dx <= radius; dx++) for (let dz = -radius; dz <= radius; dz++) {
+        for (let dy = 0; dy <= radius; dy++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz), dy) !== radius) continue;
+          const cell = { x: origin.x + dx, y: origin.y + dy, z: origin.z + dz };
+          let block;
+          try {
+            block = dimension.getBlock(cell);
+          } catch {
+            continue;
+          }
+          if (!block?.isAir) continue;
+          try {
+            world3.structureManager.place(id, dimension, cell, { includeEntities: false });
+          } catch {
+          }
+          const hive = dimension.getBlock(cell);
+          if (hive?.typeId !== NEST) return false;
+          if (job.silkDrop) {
+            if (!dropOccupiedNest(dimension, hive, honey, job.silkDrop)) return false;
+            world3.structureManager.delete(id);
+            return true;
+          }
+          world3.structureManager.delete(id);
+          try {
+            applyHoney(hive, honey);
+            dimension.runCommand(`setblock ${cell.x} ${cell.y} ${cell.z} air destroy`);
+          } catch {
+          }
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function attempt() {
+    if (release()) {
+      pending.delete(id);
+      if (saved) world3.setDynamicProperty(key);
+      return;
+    }
+    if (!saved) {
+      world3.setDynamicProperty(key, JSON.stringify(job));
+      saved = true;
+    }
+    pending.add(id);
+    system2.runTimeout(attempt, 100);
+  }
+  attempt();
+}
+
 // src/storage/DynamicPropertyJsonStore.ts
-import { world as world3 } from "@minecraft/server";
+import { world as world4 } from "@minecraft/server";
 var DEFAULT_CHUNK_SIZE = 3e4;
 var _lastJson, _nextGeneration, _DynamicPropertyJsonStore_instances, tryDeleteGeneration_fn, createGeneration_fn, getActiveManifest_fn, manifestKey_fn, chunkKey_fn;
 var DynamicPropertyJsonStore = class {
-  constructor(prefix, chunkSize = DEFAULT_CHUNK_SIZE, target = world3) {
+  constructor(prefix, chunkSize = DEFAULT_CHUNK_SIZE, target = world4) {
     this.prefix = prefix;
     this.chunkSize = chunkSize;
     this.target = target;
@@ -1089,23 +1458,29 @@ var DynamicPropertyJsonStore = class {
     __privateAdd(this, _nextGeneration, 1);
   }
   load() {
+    const result = this.read();
+    return result.status === "ok" ? result.value : void 0;
+  }
+  read() {
     try {
-      const manifest = __privateMethod(this, _DynamicPropertyJsonStore_instances, getActiveManifest_fn).call(this);
-      if (!manifest) return void 0;
+      const raw = this.target.getDynamicProperty(__privateMethod(this, _DynamicPropertyJsonStore_instances, manifestKey_fn).call(this));
+      if (raw === void 0) return { status: "missing" };
+      const manifest = typeof raw === "string" && parseManifest(raw);
+      if (!manifest) return { status: "failed" };
       let json = "";
       for (let index = 0; index < manifest.chunkCount; index++) {
         const chunk = this.target.getDynamicProperty(
           __privateMethod(this, _DynamicPropertyJsonStore_instances, chunkKey_fn).call(this, manifest.generation, index)
         );
-        if (typeof chunk !== "string") return void 0;
+        if (typeof chunk !== "string" || !chunk.length) return { status: "failed" };
         json += chunk;
       }
-      if (json.length !== manifest.byteCount) return void 0;
+      if (json.length !== manifest.byteCount) return { status: "failed" };
       const value = JSON.parse(json);
       __privateSet(this, _lastJson, json);
-      return value;
+      return { status: "ok", value };
     } catch {
-      return void 0;
+      return { status: "failed" };
     }
   }
   saveWithResult(value) {
@@ -1113,10 +1488,13 @@ var DynamicPropertyJsonStore = class {
     if (json === __privateGet(this, _lastJson)) return "unchanged";
     const chunks = splitIntoChunks(json, this.chunkSize);
     let previous;
-    const generation = __privateMethod(this, _DynamicPropertyJsonStore_instances, createGeneration_fn).call(this);
+    let generation = __privateMethod(this, _DynamicPropertyJsonStore_instances, createGeneration_fn).call(this);
+    let attemptedChunks = 0;
     try {
       previous = __privateMethod(this, _DynamicPropertyJsonStore_instances, getActiveManifest_fn).call(this);
+      if (previous?.generation === generation) generation = __privateMethod(this, _DynamicPropertyJsonStore_instances, createGeneration_fn).call(this);
       for (let index = 0; index < chunks.length; index++) {
+        attemptedChunks = index + 1;
         this.target.setDynamicProperty(__privateMethod(this, _DynamicPropertyJsonStore_instances, chunkKey_fn).call(this, generation, index), chunks[index]);
       }
       this.target.setDynamicProperty(__privateMethod(this, _DynamicPropertyJsonStore_instances, manifestKey_fn).call(this), serializeManifest({
@@ -1124,10 +1502,24 @@ var DynamicPropertyJsonStore = class {
         chunkCount: chunks.length,
         generation
       }));
-      __privateSet(this, _lastJson, json);
     } catch {
-      return "failed";
+      if (!attemptedChunks) return "failed";
+      try {
+        const key = __privateMethod(this, _DynamicPropertyJsonStore_instances, manifestKey_fn).call(this);
+        const raw = this.target.getDynamicProperty(key);
+        const active = typeof raw === "string" ? parseManifest(raw) : void 0;
+        if (active?.generation !== generation) {
+          const absent = raw === void 0 && this.target.getDynamicPropertyIds?.().includes(key) === false;
+          if (absent || active && active.generation === previous?.generation) {
+            __privateMethod(this, _DynamicPropertyJsonStore_instances, tryDeleteGeneration_fn).call(this, generation, attemptedChunks);
+          }
+          return "failed";
+        }
+      } catch {
+        return "failed";
+      }
     }
+    __privateSet(this, _lastJson, json);
     if (previous && previous.generation !== generation) {
       __privateMethod(this, _DynamicPropertyJsonStore_instances, tryDeleteGeneration_fn).call(this, previous.generation, previous.chunkCount);
     }
@@ -1182,7 +1574,7 @@ function parseManifest(value) {
   const [generation, chunks, bytes, extra] = value.split("|");
   const chunkCount = Number.parseInt(chunks ?? "", 10);
   const byteCount = Number.parseInt(bytes ?? "", 10);
-  if (!generation || extra !== void 0 || !Number.isFinite(chunkCount) || !Number.isFinite(byteCount) || chunkCount < 1 || byteCount < 0) return void 0;
+  if (!generation || !/^\d+$/.test(chunks ?? "") || !/^\d+$/.test(bytes ?? "") || extra !== void 0 || !Number.isFinite(chunkCount) || !Number.isFinite(byteCount) || chunkCount < 1 || byteCount < 0) return void 0;
   return { byteCount, chunkCount, generation };
 }
 function splitIntoChunks(value, size) {
@@ -1220,6 +1612,86 @@ var AXIS_ORDERS = [
   ["z", "y", "x"]
 ];
 function meshVoxels(locations) {
+  if (!locations.length) return [];
+  let { x, y, z } = locations[0];
+  let maxX = x, maxY = y, maxZ = z;
+  for (const cell of locations) {
+    x = Math.min(x, cell.x);
+    y = Math.min(y, cell.y);
+    z = Math.min(z, cell.z);
+    maxX = Math.max(maxX, cell.x);
+    maxY = Math.max(maxY, cell.y);
+    maxZ = Math.max(maxZ, cell.z);
+  }
+  const size = { x: maxX - x + 1, y: maxY - y + 1, z: maxZ - z + 1 };
+  const stride = { x: 1, z: size.x + 1, y: (size.x + 1) * (size.z + 1) };
+  const volume = stride.y * (size.y + 1);
+  if (volume > 65536 || volume > locations.length * 128) return meshSparseVoxels(locations);
+  const cells = new Uint8Array(volume);
+  let count = 0;
+  for (const cell of locations) {
+    const index = cell.x - x + (cell.y - y) * stride.y + (cell.z - z) * stride.z;
+    if (!cells[index]) count++;
+    cells[index] = 1;
+  }
+  const min = { x, y, z };
+  if (count === size.x * size.y * size.z) return [{ min, size }];
+  let minima = 0, maxima = 0;
+  for (let i = 0; i < volume; i++) {
+    if (!cells[i]) continue;
+    if (!cells[i - 1] && !cells[i - stride.z] && !cells[i - stride.y]) minima++;
+    if (!cells[i + 1] && !cells[i + stride.z] && !cells[i + stride.y]) maxima++;
+  }
+  const lowerBound = Math.max(minima, maxima);
+  const remaining = new Uint8Array(volume);
+  let best;
+  nextOrder: for (const [a, b, c] of AXIS_ORDERS) {
+    remaining.set(cells);
+    const da = stride[a], db = stride[b], dc = stride[c];
+    const width = size[a], height = size[b], depth = size[c];
+    const boxes = [];
+    for (let k = 0; k < depth; k++) {
+      for (let j = 0; j < height; j++) {
+        for (let i = 0, p = k * dc + j * db; i < width; i++, p += da) {
+          if (!remaining[p]) continue;
+          if (best && boxes.length + 1 >= best.length) continue nextOrder;
+          let na = 1, nb = 1, nc = 1;
+          while (remaining[p + na * da]) na++;
+          growB: for (; ; nb++) {
+            for (let u = 0; u < na; u++) {
+              if (!remaining[p + nb * db + u * da]) break growB;
+            }
+          }
+          growC: for (; ; nc++) {
+            for (let v = 0; v < nb; v++) {
+              for (let u = 0; u < na; u++) {
+                if (!remaining[p + nc * dc + v * db + u * da]) break growC;
+              }
+            }
+          }
+          for (let w = 0; w < nc; w++) {
+            for (let v = 0; v < nb; v++) {
+              for (let u = 0; u < na; u++) remaining[p + w * dc + v * db + u * da] = 0;
+            }
+          }
+          const start = { ...min };
+          start[a] += i;
+          start[b] += j;
+          start[c] += k;
+          const extent = { x: 1, y: 1, z: 1 };
+          extent[a] = na;
+          extent[b] = nb;
+          extent[c] = nc;
+          boxes.push({ min: start, size: extent });
+        }
+      }
+    }
+    if (!best || boxes.length < best.length) best = boxes;
+    if (best.length === lowerBound) break;
+  }
+  return best;
+}
+function meshSparseVoxels(locations) {
   let best;
   for (const order of AXIS_ORDERS) {
     const candidate = meshVoxelsInAxisOrder(locations, order);
@@ -1255,11 +1727,10 @@ function meshVoxelsInAxisOrder(locations, order) {
   return boxes;
 }
 function canGrowBox(remaining, start, size, axis) {
-  for (let y = 0; y < size.y; y++) {
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
+  for (let y = 0; y < (axis === "y" ? 1 : size.y); y++) {
+    for (let z = 0; z < (axis === "z" ? 1 : size.z); z++) {
+      for (let x = 0; x < (axis === "x" ? 1 : size.x); x++) {
         const offset2 = { x, y, z };
-        if (offset2[axis] !== 0) continue;
         offset2[axis] = size[axis];
         if (!remaining.has(blockKey({
           x: start.x + offset2.x,
@@ -1308,7 +1779,11 @@ var BLOCK_PHYSICS_PROPERTIES = {
   "minecraft:slime": { "restitution": 1 },
   "minecraft:soul_sand": { "friction": 1.65 },
   "minecraft:soul_soil": { "friction": 1.65 },
-  "minecraft:spruce_leaves": { "fragileImpactSpeed": 0 }
+  "minecraft:spruce_leaves": { "fragileImpactSpeed": 0 },
+  "minecraft:red_poplar_leaves": { "fragileImpactSpeed": 0 },
+  "minecraft:orange_poplar_leaves": { "fragileImpactSpeed": 0 },
+  "minecraft:yellow_poplar_leaves": { "fragileImpactSpeed": 0 },
+  "minecraft:shelf_mushroom": { "fragileImpactSpeed": 4, "restitution": 0.75 }
 };
 
 // src/content/tree/block/AttachmentSupport.ts
@@ -1320,6 +1795,10 @@ var HORIZONTAL_SUPPORTS = [
   { bit: 4, offset: { x: 0, y: 0, z: -1 } },
   { bit: 8, offset: { x: 1, y: 0, z: 0 } }
 ];
+function shelfMushroomHost(block, location = block.location) {
+  const turns = shelfMushroomQuarterTurns(block.states);
+  return turns === void 0 ? void 0 : add(location, HORIZONTAL_SUPPORTS[turns].offset);
+}
 function resolveTreeAttachmentSupport(entries, removedKeys = /* @__PURE__ */ new Set()) {
   const entriesByKey = /* @__PURE__ */ new Map();
   for (const entry of entries) {
@@ -1367,6 +1846,12 @@ function resolveAttachment(location, snapshot, entriesByKey, removedKeys, unsupp
   };
   const keyAt = (offset2) => blockKey(add(location, offset2));
   switch (snapshot.typeId) {
+    case "minecraft:shelf_mushroom": {
+      const host = shelfMushroomHost(snapshot, location);
+      if (!host) return { supported: false, supportKeys: [] };
+      const supportKey = blockKey(host);
+      return { supported: read(supportKey)?.kind === "log", supportKeys: [supportKey] };
+    }
     case "minecraft:bee_nest":
       return { supported: true, supportKeys: [] };
     case "minecraft:cocoa": {
@@ -1476,7 +1961,11 @@ var TREE_FRAGMENT_FAMILIES = [
   "mangrove",
   "pale_oak",
   "azalea",
-  "flowering_azalea"
+  "flowering_azalea",
+  "poplar",
+  "red_poplar",
+  "orange_poplar",
+  "yellow_poplar"
 ];
 var TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
   "bee_nest",
@@ -1487,7 +1976,8 @@ var TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
   "vine",
   "mangrove_roots",
   "muddy_mangrove_roots",
-  "creaking_heart"
+  "creaking_heart",
+  "shelf_mushroom"
 ];
 var TREE_LOG_FRAGMENT_TYPE_IDS = [
   "minecraft:log",
@@ -1527,7 +2017,11 @@ var TREE_LOG_FRAGMENT_TYPE_IDS = [
   "minecraft:stripped_dark_oak_wood",
   "minecraft:stripped_cherry_wood",
   "minecraft:stripped_mangrove_wood",
-  "minecraft:stripped_pale_oak_wood"
+  "minecraft:stripped_pale_oak_wood",
+  "minecraft:poplar_log",
+  "minecraft:stripped_poplar_log",
+  "minecraft:poplar_wood",
+  "minecraft:stripped_poplar_wood"
 ];
 var TREE_LEAF_FRAGMENT_TYPE_IDS = [
   "minecraft:leaves",
@@ -1543,7 +2037,10 @@ var TREE_LEAF_FRAGMENT_TYPE_IDS = [
   "minecraft:pale_oak_leaves",
   "minecraft:azalea_leaves",
   "minecraft:azalea_leaves_flowered",
-  "minecraft:flowering_azalea_leaves"
+  "minecraft:flowering_azalea_leaves",
+  "minecraft:red_poplar_leaves",
+  "minecraft:orange_poplar_leaves",
+  "minecraft:yellow_poplar_leaves"
 ];
 var TREE_LOG_STATE_AXIS_Y = 2;
 var TREE_LOG_STATE_AXIS_X = 3;
@@ -1621,6 +2118,12 @@ function createFragmentVisual(block) {
     case "minecraft:cocoa": {
       const state = encodeCocoaState(block);
       return state === void 0 ? void 0 : attachmentVisual("cocoa", state);
+    }
+    case "minecraft:shelf_mushroom": {
+      const direction = shelfMushroomQuarterTurns(block.states);
+      const growth = integerState2(block, 0, 1, "growth");
+      if (direction === void 0 || growth === void 0) return void 0;
+      return attachmentVisual("shelf_mushroom", growth * 4 + direction);
     }
     case "minecraft:hanging_roots":
       return attachmentVisual("hanging_roots", 0);
@@ -2305,16 +2808,16 @@ function isStableVisualAnchorBlock(block) {
 }
 
 // src/render/contraption/block/BlockRenderer.ts
-import { system as system4 } from "@minecraft/server";
+import { system as system5 } from "@minecraft/server";
 
 // src/render/contraption/fragment/FragmentRenderer.ts
-import { system as system3 } from "@minecraft/server";
+import { system as system4 } from "@minecraft/server";
 
 // src/render/contraption/fragment/FragmentCodec.ts
 var ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT = TREE_FRAGMENT_ORIGIN_SIZE * 512;
 
 // src/render/contraption/shared/VisualEntityUtils.ts
-import { system as system2 } from "@minecraft/server";
+import { system as system3 } from "@minecraft/server";
 var VISUAL_POSITION_WRITE_THRESHOLD = 1 / 1024;
 
 // src/render/contraption/fragment/FragmentRenderer.ts
@@ -3098,6 +3601,7 @@ function createVoxelColliderChildren(boxes, collisionResponse) {
 }
 function createPartialColliderChildren(block, shape) {
   return shape.map((box) => ({
+    blockMaterialTypeId: block.typeId === "minecraft:shelf_mushroom" ? block.typeId : void 0,
     collider: {
       size: {
         x: box.max.x - box.min.x,
@@ -3432,12 +3936,16 @@ var BIOME_FOLIAGE_CLIMATES = {
   "minecraft:taiga_mutated": { downfall: 0.8, temperature: 0.25 },
   "minecraft:the_end": { downfall: 0.5, temperature: 0.5 },
   "minecraft:warm_ocean": { downfall: 0.5, temperature: 0.5 },
-  "minecraft:warped_forest": { downfall: 0, temperature: 2 }
+  "minecraft:warped_forest": { downfall: 0, temperature: 2 },
+  "minecraft:dappled_forest": { downfall: 0.6, temperature: 0.6 }
 };
 
 // src/content/tree/foliage/TintSampling.ts
-var FIXED_CHERRY_GROVE_PALETTE_U = 8 / FOLIAGE_TINT_COORDINATE_STEPS;
-var FIXED_PALE_GARDEN_PALETTE_U = 23 / FOLIAGE_TINT_COORDINATE_STEPS;
+var FIXED_PALETTE_U = {
+  cherry_grove: 8 / FOLIAGE_TINT_COORDINATE_STEPS,
+  dappled_forest: 16 / FOLIAGE_TINT_COORDINATE_STEPS,
+  pale_garden: 23 / FOLIAGE_TINT_COORDINATE_STEPS
+};
 var FIXED_PALETTE_V = 16 / FOLIAGE_TINT_COORDINATE_STEPS;
 var TINTED_TREE_BLOCKS = /* @__PURE__ */ new Set([
   "minecraft:leaves",
@@ -3538,6 +4046,7 @@ function biomeColormapKind(typeId) {
 }
 function biomeFixedPalette(typeId) {
   if (typeId === "minecraft:cherry_grove") return "cherry_grove";
+  if (typeId === "minecraft:dappled_forest") return "dappled_forest";
   if (typeId === "minecraft:pale_garden") return "pale_garden";
   return void 0;
 }
@@ -3565,7 +4074,7 @@ function foliageColorSourceKey(source) {
 }
 function fixedPaletteUv(palette) {
   return {
-    u: palette === "pale_garden" ? FIXED_PALE_GARDEN_PALETTE_U : FIXED_CHERRY_GROVE_PALETTE_U,
+    u: FIXED_PALETTE_U[palette],
     v: FIXED_PALETTE_V
   };
 }
@@ -3603,7 +4112,7 @@ function deduplicateLocations(locations) {
 }
 
 // src/config/Settings.ts
-import { world as world4 } from "@minecraft/server";
+import { world as world5 } from "@minecraft/server";
 var TREE_BREAK_SPEED_MIN = 0;
 var TREE_BREAK_SPEED_MAX = 10;
 var TREE_BREAK_SPEED_STEP = 0.25;
@@ -3668,16 +4177,16 @@ function updateTreePhysicsSettings(next) {
 function saveTreePhysicsSettings(next) {
   const normalized = normalizeTreePhysicsSettings(next);
   try {
-    world4.setDynamicProperty(TREE_BREAK_SPEED_PROPERTY, normalized.breakSpeedMultiplier);
-    world4.setDynamicProperty(TREE_COUNT_MOTION_TIME_PROPERTY, normalized.countMotionTime);
-    world4.setDynamicProperty(TREE_LOG_BREAKAGE_PROPERTY, normalized.logBreakageEnabled);
-    world4.setDynamicProperty(TREE_OBB_COLLISION_PROPERTY, normalized.obbCollisionLevel);
-    world4.setDynamicProperty(TREE_PLAYER_CARRYING_PROPERTY, normalized.playerCarryingEnabled);
-    world4.setDynamicProperty(
+    world5.setDynamicProperty(TREE_BREAK_SPEED_PROPERTY, normalized.breakSpeedMultiplier);
+    world5.setDynamicProperty(TREE_COUNT_MOTION_TIME_PROPERTY, normalized.countMotionTime);
+    world5.setDynamicProperty(TREE_LOG_BREAKAGE_PROPERTY, normalized.logBreakageEnabled);
+    world5.setDynamicProperty(TREE_OBB_COLLISION_PROPERTY, normalized.obbCollisionLevel);
+    world5.setDynamicProperty(TREE_PLAYER_CARRYING_PROPERTY, normalized.playerCarryingEnabled);
+    world5.setDynamicProperty(
       TREE_PHYSICS_PERFORMANCE_PROPERTY,
       normalized.physicsPerformanceLevel
     );
-    world4.setDynamicProperty(
+    world5.setDynamicProperty(
       TREE_SMOOTH_PLAYER_CARRYING_PROPERTY,
       normalized.smoothPlayerCarryingEnabled
     );
@@ -3691,25 +4200,25 @@ function loadTreePhysicsSettings() {
   try {
     const next = {
       breakSpeedMultiplier: normalizeBreakSpeed(
-        world4.getDynamicProperty(TREE_BREAK_SPEED_PROPERTY)
+        world5.getDynamicProperty(TREE_BREAK_SPEED_PROPERTY)
       ),
-      countMotionTime: world4.getDynamicProperty(TREE_COUNT_MOTION_TIME_PROPERTY) === true,
+      countMotionTime: world5.getDynamicProperty(TREE_COUNT_MOTION_TIME_PROPERTY) === true,
       logBreakageEnabled: normalizeBoolean(
-        world4.getDynamicProperty(TREE_LOG_BREAKAGE_PROPERTY),
+        world5.getDynamicProperty(TREE_LOG_BREAKAGE_PROPERTY),
         TREE_LOG_BREAKAGE_DEFAULT
       ),
       obbCollisionLevel: normalizeObbCollisionLevel(
-        world4.getDynamicProperty(TREE_OBB_COLLISION_PROPERTY)
+        world5.getDynamicProperty(TREE_OBB_COLLISION_PROPERTY)
       ),
       playerCarryingEnabled: normalizeBoolean(
-        world4.getDynamicProperty(TREE_PLAYER_CARRYING_PROPERTY),
+        world5.getDynamicProperty(TREE_PLAYER_CARRYING_PROPERTY),
         TREE_PLAYER_CARRYING_DEFAULT
       ),
       physicsPerformanceLevel: normalizePhysicsPerformanceLevel(
-        world4.getDynamicProperty(TREE_PHYSICS_PERFORMANCE_PROPERTY)
+        world5.getDynamicProperty(TREE_PHYSICS_PERFORMANCE_PROPERTY)
       ),
       smoothPlayerCarryingEnabled: normalizeBoolean(
-        world4.getDynamicProperty(TREE_SMOOTH_PLAYER_CARRYING_PROPERTY),
+        world5.getDynamicProperty(TREE_SMOOTH_PLAYER_CARRYING_PROPERTY),
         TREE_SMOOTH_PLAYER_CARRYING_DEFAULT
       )
     };
@@ -4470,6 +4979,20 @@ var VANILLA_BLOCK_BREAK_SOUND_EVENTS = [
     0.8,
     1,
     1
+  ],
+  [
+    "block.poplar_leaves.break",
+    1.2,
+    1.2,
+    0.8,
+    0.8
+  ],
+  [
+    "block.shelf_mushroom.break",
+    1.2,
+    1.2,
+    0.8,
+    0.8
   ]
 ];
 var VANILLA_BLOCK_BREAK_SOUND_EVENT_INDICES = {
@@ -5630,7 +6153,15 @@ var VANILLA_BLOCK_BREAK_SOUND_EVENT_INDICES = {
   "minecraft:yellow_stained_glass_pane": 16,
   "minecraft:yellow_terracotta": 5,
   "minecraft:yellow_wool": 19,
-  "minecraft:zombie_head": 5
+  "minecraft:zombie_head": 5,
+  "minecraft:poplar_log": 0,
+  "minecraft:poplar_wood": 0,
+  "minecraft:stripped_poplar_log": 0,
+  "minecraft:stripped_poplar_wood": 0,
+  "minecraft:red_poplar_leaves": 103,
+  "minecraft:orange_poplar_leaves": 103,
+  "minecraft:yellow_poplar_leaves": 103,
+  "minecraft:shelf_mushroom": 104
 };
 var VANILLA_BLOCK_PLACE_SOUND_EVENTS = [
   [
@@ -6370,6 +6901,20 @@ var VANILLA_BLOCK_PLACE_SOUND_EVENTS = [
   ],
   [
     "place.wet_sponge",
+    0.8,
+    0.8,
+    1,
+    1
+  ],
+  [
+    "block.poplar_leaves.place",
+    0.8,
+    0.8,
+    1,
+    1
+  ],
+  [
+    "block.shelf_mushroom.place",
     0.8,
     0.8,
     1,
@@ -7534,7 +8079,15 @@ var VANILLA_BLOCK_PLACE_SOUND_EVENT_INDICES = {
   "minecraft:yellow_stained_glass_pane": 5,
   "minecraft:yellow_terracotta": 5,
   "minecraft:yellow_wool": 19,
-  "minecraft:zombie_head": 5
+  "minecraft:zombie_head": 5,
+  "minecraft:poplar_log": 0,
+  "minecraft:poplar_wood": 0,
+  "minecraft:stripped_poplar_log": 0,
+  "minecraft:stripped_poplar_wood": 0,
+  "minecraft:red_poplar_leaves": 106,
+  "minecraft:orange_poplar_leaves": 106,
+  "minecraft:yellow_poplar_leaves": 106,
+  "minecraft:shelf_mushroom": 107
 };
 var VANILLA_TREE_HIT_SOUND_EVENTS = [
   [
@@ -7613,6 +8166,13 @@ var VANILLA_TREE_HIT_SOUND_EVENTS = [
     0.5,
     0.3,
     0.3
+  ],
+  [
+    "block.poplar_leaves.hit",
+    0.8,
+    0.8,
+    1,
+    1
   ]
 ];
 var VANILLA_TREE_HIT_SOUND_EVENT_INDICES = {
@@ -7676,7 +8236,14 @@ var VANILLA_TREE_HIT_SOUND_EVENT_INDICES = {
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11
 };
 
 // src/data/BlockSound.ts
@@ -8518,7 +9085,7 @@ function readWorldBlockProbeBatch(dimension, locations) {
 var FACE_OFFSET_DELTAS = FACE_OFFSETS2.map(packOffset);
 var SUPPORT_OFFSET_DELTAS = NEIGHBOR_OFFSETS.map(packOffset);
 var LOCAL_TOPOLOGY_PROOF_LIMIT = 256;
-var _blocksByKey, _canonicalSingleComponent, _TreeEditTopologyIndex_instances, addBlock_fn, provesSingleComponentAfterRemoval_fn, leafRegionReachesLog_fn, nonTreeRegionReachesTree_fn, logsConnectTargets_fn, faceLogNeighbors_fn, neighborKeys_fn;
+var _blocksByKey, _canonicalSingleComponent, _TreeEditTopologyIndex_instances, addBlock_fn, provesSingleComponentAfterRemoval_fn, leafRegionReachesLog_fn, nonTreeRegionReachesTree_fn, logsConnectTargets_fn, logNeighbors_fn, neighborKeys_fn;
 var TreeEditTopologyIndex = class {
   constructor(blocks, canonicalSingleComponent = false) {
     __privateAdd(this, _TreeEditTopologyIndex_instances);
@@ -8599,7 +9166,7 @@ provesSingleComponentAfterRemoval_fn = function(removedKeys) {
     if (!removed) return false;
     const kind = treeBlockKind(removed.typeId);
     if (kind === "log") {
-      const logNeighbors = __privateMethod(this, _TreeEditTopologyIndex_instances, faceLogNeighbors_fn).call(this, removedKey, removedKeys);
+      const logNeighbors = __privateMethod(this, _TreeEditTopologyIndex_instances, logNeighbors_fn).call(this, removedKey, removedKeys);
       if (logNeighbors.length > 1) {
         const result = __privateMethod(this, _TreeEditTopologyIndex_instances, logsConnectTargets_fn).call(this, logNeighbors[0], new Set(logNeighbors.slice(1)), removedKeys, LOCAL_TOPOLOGY_PROOF_LIMIT - visitedCount);
         if (!result.complete) return false;
@@ -8669,14 +9236,14 @@ nonTreeRegionReachesTree_fn = function(startKey, removedKeys, budget) {
   }
   return { complete: false, visited: visited.size };
 };
-/** Face-adjacency BFS through surviving logs proving startKey reaches every target. */
+/** 26-neighbor BFS through surviving logs proving startKey reaches every target. */
 logsConnectTargets_fn = function(startKey, targets, removedKeys, budget) {
   const queue = [startKey];
   const visited = /* @__PURE__ */ new Set([startKey]);
   targets.delete(startKey);
   for (let index = 0; index < queue.length && targets.size > 0; index++) {
     if (visited.size > budget) return { complete: false, visited: visited.size };
-    for (const neighborKey of __privateMethod(this, _TreeEditTopologyIndex_instances, neighborKeys_fn).call(this, queue[index], FACE_OFFSET_DELTAS)) {
+    for (const neighborKey of __privateMethod(this, _TreeEditTopologyIndex_instances, neighborKeys_fn).call(this, queue[index], SUPPORT_OFFSET_DELTAS)) {
       if (removedKeys.has(neighborKey) || visited.has(neighborKey)) continue;
       const neighbor = __privateGet(this, _blocksByKey).get(neighborKey);
       if (!neighbor || treeBlockKind(neighbor.typeId) !== "log") continue;
@@ -8687,9 +9254,9 @@ logsConnectTargets_fn = function(startKey, targets, removedKeys, budget) {
   }
   return { complete: targets.size === 0, visited: visited.size };
 };
-faceLogNeighbors_fn = function(key, removedKeys) {
+logNeighbors_fn = function(key, removedKeys) {
   const result = [];
-  for (const neighborKey of __privateMethod(this, _TreeEditTopologyIndex_instances, neighborKeys_fn).call(this, key, FACE_OFFSET_DELTAS)) {
+  for (const neighborKey of __privateMethod(this, _TreeEditTopologyIndex_instances, neighborKeys_fn).call(this, key, SUPPORT_OFFSET_DELTAS)) {
     if (removedKeys.has(neighborKey)) continue;
     const neighbor = __privateGet(this, _blocksByKey).get(neighborKey);
     if (neighbor && treeBlockKind(neighbor.typeId) === "log") result.push(neighborKey);
@@ -8731,7 +9298,7 @@ function createTreeEditTopologyPlan(blocks, snapshotsByKey) {
       const block = blocksByKey.get(key);
       ownerByKey.set(key, componentIndex);
       component.blocks.push(block);
-      for (const delta of FACE_OFFSET_DELTAS) {
+      for (const delta of SUPPORT_OFFSET_DELTAS) {
         const neighborKey = key + delta;
         if (!unvisitedLogs.delete(neighborKey)) continue;
         queue.push(neighborKey);
@@ -9092,7 +9659,7 @@ function clampTravel(value) {
 }
 
 // src/storage/ContraptionSerialization.ts
-import { EnchantmentType, ItemStack } from "@minecraft/server";
+import { EnchantmentType, ItemStack as ItemStack2 } from "@minecraft/server";
 
 // src/physics/motion/RotationContinuity.ts
 var DEGREES_TO_RADIANS = Math.PI / 180;
@@ -9132,13 +9699,15 @@ function isContraptionManifest(value) {
 function cloneChestStorageBinding(binding) {
   return {
     localLocation: { ...binding.localLocation },
+    previousOwnerId: binding.previousOwnerId,
+    earlierOwnerIds: binding.earlierOwnerIds?.slice(),
     storageId: binding.storageId
   };
 }
 function isChestStorageBinding(value) {
   if (!value || typeof value !== "object") return false;
   const binding = value;
-  return hasOnlyKeys(binding, ["localLocation", "storageId"]) && isVector(binding.localLocation) && Number.isInteger(binding.localLocation.x) && Number.isInteger(binding.localLocation.y) && Number.isInteger(binding.localLocation.z) && typeof binding.storageId === "string" && binding.storageId.length > 0;
+  return hasOnlyKeys(binding, ["localLocation", "storageId", "previousOwnerId", "earlierOwnerIds"]) && (binding.previousOwnerId === void 0 || typeof binding.previousOwnerId === "string" && binding.previousOwnerId.length > 0) && (binding.earlierOwnerIds === void 0 || binding.previousOwnerId !== void 0 && Array.isArray(binding.earlierOwnerIds) && binding.earlierOwnerIds.every((id) => typeof id === "string" && id.length > 0)) && isVector(binding.localLocation) && Number.isInteger(binding.localLocation.x) && Number.isInteger(binding.localLocation.y) && Number.isInteger(binding.localLocation.z) && typeof binding.storageId === "string" && binding.storageId.length > 0;
 }
 function splitSerializedContraption(tree) {
   const {
@@ -9156,6 +9725,7 @@ function splitSerializedContraption(tree) {
     sleepTicksPerLog,
     sleepTimeoutTicks,
     snapshots,
+    tiltGravityTicks: _legacyTiltGravityTicks,
     ...state
   } = tree;
   return {
@@ -9181,7 +9751,7 @@ function splitSerializedContraption(tree) {
 function isSerializedContraption(value) {
   if (!value || typeof value !== "object") return false;
   const tree = value;
-  return typeof tree.id === "string" && typeof tree.automaticLifecyclePaused === "boolean" && typeof tree.dimensionId === "string" && Number.isInteger(tree.editJournalSequence) && tree.editJournalSequence >= 0 && isVector(tree.location) && isVector(tree.rotation) && isVector(tree.velocity) && isVector(tree.angularVelocity) && Array.isArray(tree.blocks) && tree.blocks.length > 0 && Array.isArray(tree.chestStorages) && tree.chestStorages.every(isChestStorageBinding) && Array.isArray(tree.detachedAttachments) && tree.detachedAttachments.every(isSerializedSnapshotEntry) && Number.isInteger(tree.detachedAttachmentCursor) && tree.detachedAttachmentCursor >= 0 && Array.isArray(tree.snapshots) && Array.isArray(tree.leaves) && Array.isArray(tree.visualEntityIds) && typeof tree.sleepTicks === "number" && Number.isInteger(tree.sleepTicksPerLog) && tree.sleepTicksPerLog > 0 && typeof tree.sleepTimeoutTicks === "number" && tree.sleepTicksPerLog <= tree.sleepTimeoutTicks && typeof tree.sleeping === "boolean" && typeof tree.sourceCommitted === "boolean" && (tree.pendingLavaDestruction === void 0 || typeof tree.pendingLavaDestruction === "boolean") && typeof tree.lavaExposureTicks === "number" && Number.isFinite(tree.lavaExposureTicks) && typeof tree.decayProgress === "number" && typeof tree.attachmentProbeCursor === "number" && typeof tree.fragileProbeCursor === "number" && typeof tree.worldLeafProbeCursor === "number" && isSerializedLeafPhysics(tree.leafPhysics) && isSerializedLogBreakage(tree.logBreakage) && typeof tree.logBreakDamage === "number" && Number.isFinite(tree.logBreakDamage) && tree.logBreakDamage >= 0 && Number.isInteger(tree.logBreakGeneration) && tree.logBreakGeneration >= 0 && (tree.pendingLogBreak === void 0 || isSerializedPendingLogBreak(tree.pendingLogBreak)) && (tree.pendingLogBreak === void 0 || tree.pendingLogBreak.generation === tree.logBreakGeneration) && Number.isInteger(tree.playerEditRevision) && tree.playerEditRevision >= 0 && (tree.foliageTint === void 0 || isContraptionFoliageTint(tree.foliageTint)) && typeof tree.nextDecayDelayTicks === "number" && typeof tree.probeCursor === "number" && typeof tree.boundaryThreatTicks === "number" && Number.isInteger(tree.visualGeneration) && tree.visualGeneration >= 0 && !!tree.lastSafePose && isVector(tree.lastSafePose.location) && isVector(tree.lastSafePose.rotation);
+  return typeof tree.id === "string" && typeof tree.automaticLifecyclePaused === "boolean" && typeof tree.dimensionId === "string" && Number.isInteger(tree.editJournalSequence) && tree.editJournalSequence >= 0 && isVector(tree.location) && isVector(tree.rotation) && isVector(tree.velocity) && isVector(tree.angularVelocity) && Array.isArray(tree.blocks) && tree.blocks.length > 0 && Array.isArray(tree.chestStorages) && tree.chestStorages.every(isChestStorageBinding) && Array.isArray(tree.detachedAttachments) && tree.detachedAttachments.every(isSerializedSnapshotEntry) && Number.isInteger(tree.detachedAttachmentCursor) && tree.detachedAttachmentCursor >= 0 && Array.isArray(tree.snapshots) && Array.isArray(tree.leaves) && Array.isArray(tree.visualEntityIds) && (tree.tiltGravityTicks === void 0 || Number.isInteger(tree.tiltGravityTicks) && tree.tiltGravityTicks >= 0 && tree.tiltGravityTicks <= 400) && typeof tree.sleepTicks === "number" && Number.isInteger(tree.sleepTicksPerLog) && tree.sleepTicksPerLog > 0 && typeof tree.sleepTimeoutTicks === "number" && tree.sleepTicksPerLog <= tree.sleepTimeoutTicks && typeof tree.sleeping === "boolean" && typeof tree.sourceCommitted === "boolean" && (tree.pendingLavaDestruction === void 0 || typeof tree.pendingLavaDestruction === "boolean") && typeof tree.lavaExposureTicks === "number" && Number.isFinite(tree.lavaExposureTicks) && typeof tree.decayProgress === "number" && typeof tree.attachmentProbeCursor === "number" && typeof tree.fragileProbeCursor === "number" && typeof tree.worldLeafProbeCursor === "number" && isSerializedLeafPhysics(tree.leafPhysics) && isSerializedLogBreakage(tree.logBreakage) && typeof tree.logBreakDamage === "number" && Number.isFinite(tree.logBreakDamage) && tree.logBreakDamage >= 0 && Number.isInteger(tree.logBreakGeneration) && tree.logBreakGeneration >= 0 && (tree.pendingLogBreak === void 0 || isSerializedPendingLogBreak(tree.pendingLogBreak)) && (tree.pendingLogBreak === void 0 || tree.pendingLogBreak.generation === tree.logBreakGeneration) && Number.isInteger(tree.playerEditRevision) && tree.playerEditRevision >= 0 && (tree.foliageTint === void 0 || isContraptionFoliageTint(tree.foliageTint)) && typeof tree.nextDecayDelayTicks === "number" && typeof tree.probeCursor === "number" && typeof tree.boundaryThreatTicks === "number" && Number.isInteger(tree.visualGeneration) && tree.visualGeneration >= 0 && !!tree.lastSafePose && isVector(tree.lastSafePose.location) && isVector(tree.lastSafePose.rotation);
 }
 function isSerializedLeafPhysics(value) {
   if (!value || typeof value !== "object") return false;
@@ -9211,8 +9781,8 @@ function isSerializedLogBreakGroup(value) {
 }
 function isSerializedPendingLogBreak(value) {
   if (!value || typeof value !== "object") return false;
-  const pending = value;
-  return hasOnlyKeys(pending, ["generation", "keys", "sleepTimeoutTicks"]) && Number.isInteger(pending.generation) && pending.generation > 0 && Array.isArray(pending.keys) && pending.keys.length > 0 && pending.keys.every((key) => typeof key === "string") && new Set(pending.keys).size === pending.keys.length && Number.isInteger(pending.sleepTimeoutTicks) && pending.sleepTimeoutTicks > 0;
+  const pending2 = value;
+  return hasOnlyKeys(pending2, ["generation", "keys", "sleepTimeoutTicks"]) && Number.isInteger(pending2.generation) && pending2.generation > 0 && Array.isArray(pending2.keys) && pending2.keys.length > 0 && pending2.keys.every((key) => typeof key === "string") && new Set(pending2.keys).size === pending2.keys.length && Number.isInteger(pending2.sleepTimeoutTicks) && pending2.sleepTimeoutTicks > 0;
 }
 function isSerializedSnapshotEntry(value) {
   if (!value || typeof value !== "object") return false;
@@ -9221,7 +9791,7 @@ function isSerializedSnapshotEntry(value) {
     return false;
   }
   const snapshot = entry.snapshot;
-  return isVector(snapshot.location) && typeof snapshot.typeId === "string" && (snapshot.kind === "attachment" || snapshot.kind === "block" || snapshot.kind === "leaf" || snapshot.kind === "log" || snapshot.kind === "root") && !!snapshot.states && typeof snapshot.states === "object" && (snapshot.mapColor === void 0 || isTreeBlockMapColor(snapshot.mapColor));
+  return isVector(snapshot.location) && typeof snapshot.typeId === "string" && (snapshot.nestStructure === void 0 || snapshot.typeId === "minecraft:bee_nest" && typeof snapshot.nestStructure === "string" && /^treephysics:nest_[a-z0-9_]+$/.test(snapshot.nestStructure)) && (snapshot.kind === "attachment" || snapshot.kind === "block" || snapshot.kind === "leaf" || snapshot.kind === "log" || snapshot.kind === "root") && !!snapshot.states && typeof snapshot.states === "object" && (snapshot.mapColor === void 0 || isTreeBlockMapColor(snapshot.mapColor));
 }
 function normalizeDetachedAttachmentCursor(saved) {
   return Math.min(
@@ -9363,6 +9933,7 @@ function pruneSerializedLogBreakage(serialized, remainingKeys) {
 function cloneSnapshot(snapshot) {
   return {
     kind: snapshot.kind,
+    nestStructure: snapshot.nestStructure,
     location: { ...snapshot.location },
     mapColor: snapshot.mapColor ? { ...snapshot.mapColor } : void 0,
     states: { ...snapshot.states },
@@ -9403,7 +9974,7 @@ function serializeTool(tool) {
 function deserializeTool(tool) {
   if (!tool) return void 0;
   try {
-    const item = new ItemStack(tool.typeId);
+    const item = new ItemStack2(tool.typeId);
     const enchantable = item.getComponent("minecraft:enchantable");
     if (enchantable) {
       for (const enchantment of tool.enchantments) {
@@ -13880,6 +14451,7 @@ var MANGROVE_SWAMP_FOLIAGE_COLOR = color(141, 177, 39);
 var BIRCH_FOLIAGE_COLOR = color(128, 167, 85);
 var EVERGREEN_FOLIAGE_COLOR = color(97, 153, 97);
 var CHERRY_GROVE_FOLIAGE_COLOR = color(182, 219, 97);
+var DAPPLED_FOREST_FOLIAGE_COLOR = color(230, 142, 48);
 var PALE_GARDEN_FOLIAGE_COLOR = color(135, 141, 118);
 function resolveTreeParticleFoliageColor(block, localLocation, field = DEFAULT_CONTRAPTION_FOLIAGE_TINT) {
   const kind = particleColormapKind(block, field.mapKind);
@@ -13889,7 +14461,9 @@ function resolveTreeParticleFoliageColor(block, localLocation, field = DEFAULT_C
   if (kind === FOLIAGE_COLORMAP_BIRCH) return BIRCH_FOLIAGE_COLOR;
   if (kind === FOLIAGE_COLORMAP_EVERGREEN) return EVERGREEN_FOLIAGE_COLOR;
   if (kind === FOLIAGE_COLORMAP_FIXED) {
-    return field.uAtLocalOrigin >= 0.5 ? PALE_GARDEN_FOLIAGE_COLOR : CHERRY_GROVE_FOLIAGE_COLOR;
+    if (field.uAtLocalOrigin < 3 / 8) return CHERRY_GROVE_FOLIAGE_COLOR;
+    if (field.uAtLocalOrigin < 5 / 8) return DAPPLED_FOREST_FOLIAGE_COLOR;
+    return PALE_GARDEN_FOLIAGE_COLOR;
   }
   const colorAt = sampleVanillaFoliageColor(
     foliageFieldCoordinate(field, localLocation, "u"),
@@ -13900,7 +14474,7 @@ function resolveTreeParticleFoliageColor(block, localLocation, field = DEFAULT_C
 function foliageColormapKindForTreeFamily(family, biomeKind) {
   if (family === "spruce") return FOLIAGE_COLORMAP_EVERGREEN;
   if (family === "birch") return FOLIAGE_COLORMAP_BIRCH;
-  if (family === "cherry" || family === "pale_oak" || family === "azalea" || family === "flowering_azalea") return FOLIAGE_COLORMAP_DISABLED;
+  if (family === "cherry" || family === "pale_oak" || family === "azalea" || family === "flowering_azalea" || family === "red_poplar" || family === "orange_poplar" || family === "yellow_poplar") return FOLIAGE_COLORMAP_DISABLED;
   return biomeKind;
 }
 function particleColormapKind(block, biomeKind) {
@@ -14048,6 +14622,8 @@ function getTreeParticleEffectSuffix(snapshot) {
       return "bee_nest_side";
     case "cocoa":
       return `cocoa_stage_${Math.floor(visual.state / 4)}`;
+    case "shelf_mushroom":
+      return "shelf_mushroom";
     case "hanging_roots":
       return "hanging_roots";
     case "mangrove_propagule":
@@ -14204,7 +14780,7 @@ function clampParticleColor(value) {
 // src/content/tree/contraption/SettlementEffects.ts
 import {
   BlockPermutation,
-  world as world5
+  world as world6
 } from "@minecraft/server";
 
 // src/content/tree/contraption/ItemDropBatching.ts
@@ -14291,8 +14867,6 @@ var DROP_MERGE_ITEM_THRESHOLD = 16;
 var FINAL_SETTLEMENT_POSITIONAL_OPERATION_LIMIT = 64;
 var FINAL_SETTLEMENT_MAX_CENTRALIZED_PARTICLES = 32;
 var DETACHED_ATTACHMENT_MAX_PARTICLES = 32;
-var BEE_NEST_TYPE_ID = "minecraft:bee_nest";
-var BEE_ENTITY_TYPE_ID = "minecraft:bee";
 function spawnPermutationDrops(dimension, snapshot, location, tool, tagPrefix, existingTags = /* @__PURE__ */ new Set()) {
   const drops = generatePermutationDrops(snapshot, tool).map((item, index) => ({
     item,
@@ -14304,7 +14878,7 @@ function spawnPermutationDrops(dimension, snapshot, location, tool, tagPrefix, e
 function generatePermutationDrops(snapshot, tool) {
   try {
     const permutation = BlockPermutation.resolve(snapshot.typeId, { ...snapshot.states });
-    return world5.getLootTableManager().generateLootFromBlockPermutation(permutation, tool) ?? [];
+    return world6.getLootTableManager().generateLootFromBlockPermutation(permutation, tool) ?? [];
   } catch {
     return [];
   }
@@ -14323,17 +14897,7 @@ function spawnItemDropBatch(dimension, drops, mergeWhenLarge, tagPrefix, existin
   }
 }
 function spawnBeeNestBees(dimension, snapshot, location, tagPrefix, existingTags = /* @__PURE__ */ new Set()) {
-  if (snapshot.typeId !== BEE_NEST_TYPE_ID) return;
-  const count = getBeeNestSpawnCount(snapshot.states.honey_level);
-  for (let index = 0; index < count; index++) {
-    try {
-      const tag = tagPrefix ? `${tagPrefix}_bee_${index}` : void 0;
-      if (tag && existingTags.has(tag)) continue;
-      const entity = dimension.spawnEntity(BEE_ENTITY_TYPE_ID, location);
-      if (tag) entity.addTag(tag);
-    } catch {
-    }
-  }
+  releaseNest(dimension, snapshot, location);
 }
 function appendDetachedAttachmentOperations(operations, attachments, cursor) {
   const start = Math.min(attachments.length, Math.max(0, Math.floor(cursor)));
@@ -14378,70 +14942,70 @@ function resolveFinalSettlementDropAnchor(operations, fallback) {
     z: (minZ + maxZ) * 0.5
   };
 }
-function spawnSettlementOperation(pending, operation) {
-  const tagPrefix = `treephysics_settle_${pending.id}_${operation.key}`;
-  const existingTags = pending.deduplicate ? getNearbySettlementTags(pending.dimension, operation.location, tagPrefix) : /* @__PURE__ */ new Set();
+function spawnSettlementOperation(pending2, operation) {
+  const tagPrefix = `treephysics_settle_${pending2.id}_${operation.key}`;
+  const existingTags = pending2.deduplicate ? getNearbySettlementTags(pending2.dimension, operation.location, tagPrefix) : /* @__PURE__ */ new Set();
   if (operation.spawnParticle) {
     spawnBlockParticle(
-      pending.dimension,
+      pending2.dimension,
       operation.location,
       operation.snapshot,
       operation.localLocation,
-      pending.foliageTint,
+      pending2.foliageTint,
       { kind: "destruct", profile: BLOCK_BREAK_PARTICLE_PROFILE }
     );
   }
   spawnPermutationDrops(
-    pending.dimension,
+    pending2.dimension,
     operation.snapshot,
     operation.location,
-    pending.lootTool,
+    pending2.lootTool,
     tagPrefix,
     existingTags
   );
   spawnBeeNestBees(
-    pending.dimension,
+    pending2.dimension,
     operation.snapshot,
     operation.location,
     tagPrefix,
     existingTags
   );
 }
-function spawnFinalSettlementBatch(pending) {
-  if (pending.operations.length <= FINAL_SETTLEMENT_POSITIONAL_OPERATION_LIMIT) {
-    for (const operation of pending.operations) spawnSettlementOperation(pending, operation);
+function spawnFinalSettlementBatch(pending2) {
+  if (pending2.operations.length <= FINAL_SETTLEMENT_POSITIONAL_OPERATION_LIMIT) {
+    for (const operation of pending2.operations) spawnSettlementOperation(pending2, operation);
     return;
   }
-  const itemTagPrefix = `treephysics_settle_${pending.id}_batch`;
-  const existingItemTags = pending.deduplicate ? getNearbySettlementTags(pending.dimension, pending.dropAnchor, itemTagPrefix, 8) : /* @__PURE__ */ new Set();
+  const itemTagPrefix = `treephysics_settle_${pending2.id}_batch`;
+  const existingItemTags = pending2.deduplicate ? getNearbySettlementTags(pending2.dimension, pending2.dropAnchor, itemTagPrefix, 8) : /* @__PURE__ */ new Set();
   const drops = [];
-  for (let operationIndex = 0; operationIndex < pending.operations.length; operationIndex++) {
-    const operation = pending.operations[operationIndex];
-    for (const item of generatePermutationDrops(operation.snapshot, pending.lootTool)) {
-      drops.push({ item, location: pending.dropAnchor });
+  for (let operationIndex = 0; operationIndex < pending2.operations.length; operationIndex++) {
+    const operation = pending2.operations[operationIndex];
+    for (const item of generatePermutationDrops(operation.snapshot, pending2.lootTool)) {
+      drops.push({ item, location: pending2.dropAnchor });
     }
     if (operation.spawnParticle && isDeterministicParticleSample(
       operationIndex,
-      pending.operations.length,
+      pending2.operations.length,
       FINAL_SETTLEMENT_MAX_CENTRALIZED_PARTICLES
     )) {
       spawnBlockParticle(
-        pending.dimension,
+        pending2.dimension,
         operation.location,
         operation.snapshot,
         operation.localLocation,
-        pending.foliageTint,
+        pending2.foliageTint,
         { kind: "destruct", profile: BLOCK_BREAK_PARTICLE_PROFILE }
       );
     }
-    const operationTagPrefix = `treephysics_settle_${pending.id}_${operation.key}`;
-    const existingOperationTags = pending.deduplicate ? getNearbySettlementTags(
-      pending.dimension,
+    const operationTagPrefix = `treephysics_settle_${pending2.id}_${operation.key}`;
+    const existingOperationTags = pending2.deduplicate ? getNearbySettlementTags(
+      pending2.dimension,
       operation.location,
       operationTagPrefix
     ) : /* @__PURE__ */ new Set();
     spawnBeeNestBees(
-      pending.dimension,
+      pending2.dimension,
       operation.snapshot,
       operation.location,
       operationTagPrefix,
@@ -14449,24 +15013,24 @@ function spawnFinalSettlementBatch(pending) {
     );
   }
   spawnItemDropBatch(
-    pending.dimension,
+    pending2.dimension,
     drops,
     true,
     itemTagPrefix,
     existingItemTags
   );
 }
-function spawnSettlementOperations(pending, operations) {
-  if (!pending.mergeDrops || operations.length === 0) {
-    for (const operation of operations) spawnSettlementOperation(pending, operation);
+function spawnSettlementOperations(pending2, operations) {
+  if (!pending2.mergeDrops || operations.length === 0) {
+    for (const operation of operations) spawnSettlementOperation(pending2, operation);
     return;
   }
-  const settlementPrefix = `treephysics_settle_${pending.id}_`;
-  const existingTags = pending.deduplicate ? getSettlementTagsForOperations(pending.dimension, operations, settlementPrefix) : /* @__PURE__ */ new Set();
+  const settlementPrefix = `treephysics_settle_${pending2.id}_`;
+  const existingTags = pending2.deduplicate ? getSettlementTagsForOperations(pending2.dimension, operations, settlementPrefix) : /* @__PURE__ */ new Set();
   const drops = [];
   for (const operation of operations) {
     const operationPrefix = `${settlementPrefix}${operation.key}`;
-    const generated = generatePermutationDrops(operation.snapshot, pending.lootTool);
+    const generated = generatePermutationDrops(operation.snapshot, pending2.lootTool);
     for (let index = 0; index < generated.length; index++) {
       const operationTag = `${operationPrefix}_item_${index}`;
       if (existingTags.has(operationTag)) continue;
@@ -14474,16 +15038,16 @@ function spawnSettlementOperations(pending, operations) {
     }
     if (operation.spawnParticle) {
       spawnBlockParticle(
-        pending.dimension,
+        pending2.dimension,
         operation.location,
         operation.snapshot,
         operation.localLocation,
-        pending.foliageTint,
+        pending2.foliageTint,
         { kind: "destruct", profile: BLOCK_BREAK_PARTICLE_PROFILE }
       );
     }
     spawnBeeNestBees(
-      pending.dimension,
+      pending2.dimension,
       operation.snapshot,
       operation.location,
       operationPrefix,
@@ -14493,7 +15057,7 @@ function spawnSettlementOperations(pending, operations) {
   const first = operations[0].key;
   const last = operations[operations.length - 1].key;
   spawnItemDropBatch(
-    pending.dimension,
+    pending2.dimension,
     drops,
     true,
     `${settlementPrefix}merge_${first}_${last}`,
@@ -14534,12 +15098,6 @@ function getSettlementTagsForOperations(dimension, operations, prefix) {
   };
   const maxDistance = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) / 2 + 4;
   return getNearbySettlementTags(dimension, location, prefix, maxDistance);
-}
-function getBeeNestSpawnCount(honeyLevel) {
-  const numeric = Number(honeyLevel);
-  if (!Number.isFinite(numeric)) return 0;
-  const level = Math.max(0, Math.min(5, Math.floor(numeric)));
-  return Math.min(3, Math.ceil(level / 2));
 }
 
 // src/content/tree/contraption/Damage.ts
@@ -14751,6 +15309,7 @@ var FLUID_ENTRY_SOUND_SATURATION = 0.5;
 var LAVA_DESTRUCTION_MAX_ANCHORS = 8;
 var LAVA_DESTRUCTION_MAX_SMOKE = 32;
 var PERSISTENCE_INTERVAL_TICKS = 20;
+var HONEY_DRIP_INTERVAL_TICKS = 10;
 var SETTLEMENT_MAX_TICKS = 20;
 var RESTORE_HORIZONTAL_RADIUS = 96;
 var RESTORE_VERTICAL_RADIUS = 96;
@@ -14764,11 +15323,12 @@ var TREE_LAVA_SPLASH_PARTICLE_ID = "treephysics:tree_lava_splash";
 var TREE_LAVA_SMOKE_PARTICLE_ID = "treephysics:tree_lava_smoke";
 var CONTRAPTION_VISUAL_TAG_PREFIX = "treephysics_contraption_";
 var RESTORE_RETRY_TICKS = 20;
+var UNPUBLISHED_CHUNK = /^(?:manifest|tree_[a-z0-9_]+_(?:structure|state|journal))_g_[a-z0-9]+_[a-z0-9]+_\d+$/i;
 var VISUAL_INTEGRITY_CHECK_INTERVAL_TICKS = 20;
 function createContraptionVisualTag(id, generation) {
   return `${CONTRAPTION_VISUAL_TAG_PREFIX}${id}_${Math.max(0, Math.floor(generation))}`;
 }
-var _activeTreeTickBuffer, _chunkReadabilityCache, _collisionEffectKeys, _collisionWorldBlockCache, _damageTreeBuffer, _damageCooldownUntilTick, _fragileProbeCandidateMarks, _fragileProbeLocationsByDimension, _fragileProbeSampleBuffer, _pendingContraptionBlockBreaks, _pendingDetachedAttachments, _pendingLeafGroupBreaks, _pendingLogImpacts, _pendingSettlements, _pendingWorldBreaks, _persistenceSignatures, _managedVisualEntityIds, _managedVisualEntityIdsByContraption, _reportedRestoreFailures, _restoreRetryAfterTick, _dirtyContraptionStates, _dirtyContraptionStructures, _editJournals, _deletedContraptionIds, _persistedContraptionIds, _savedContraptions, _contraptionStores, _contraptions, _canBreakWorldLeaf, _chestStorage, _configureDimension, _crossDomain, _isDamageImmune, _onContraptionReplaced, _onWorldBlocksChanged, _manifestStore, _store, _initialized, _loadedVisualReconciledDimensions, _loadedVisualReconcileRetryTick, _collisionCacheTick, _nextContraptionId, _ContraptionLifecycle_instances, ensureTopologyIndex_fn, getTreeStores_fn, clearPendingCollisionState_fn, requireBlockEffectSnapshot_fn, replaceTreeWithTopologyComponents_fn, applyPlayerEditInPlace_fn, applyTreeAttachmentStateUpdates_fn, emitPlayerEditBreakEffects_fn, handleIndexedWorldSensorCollision_fn, damageEntities_fn, damageTreeCandidates_fn, tickLavaExposure_fn, beginLavaDestruction_fn, tickSettlement_fn, settleTree_fn, tickCrossDomain_fn, deferSettlement_fn, restoreAvailableTrees_fn, finishSavedPendingLogBreak_fn, resolvePreparedSource_fn, queueSavedSettlement_fn, restoreState_fn, serializeTree_fn, refreshPersistenceSlice_fn, appendTreeEditJournal_fn, refreshTreeSnapshot_fn, materializeJournaledTree_fn, writeSave_fn, clearTreeDirtyState_fn, deleteTreeRecord_fn, restoreTreeRecordAfterFailedEdit_fn, discardUncommittedTree_fn, startReadyDetachedAttachmentJobs_fn, runDetachedAttachmentJob_fn, runDetachedAttachmentSynchronously_fn, persistDetachedAttachmentCursor_fn, finishDetachedAttachmentSettlement_fn, cancelDetachedAttachmentSettlement_fn, startReadySettlementJobs_fn, finishPendingSettlement_fn, trackContraptionVisuals_fn, refreshContraptionVisualTracking_fn, untrackContraptionVisuals_fn, reconcileLoadedVisuals_fn, reconcileSavedVisuals_fn, createContraptionId_fn, getActiveLeafPhysicsBudget_fn, pruneDamageState_fn, queueCollidingContraptionBlock_fn, queueContraptionBlock_fn, queueLeafGroup_fn, queueTreeLogImpact_fn, spawnCollisionParticles_fn, isLiquidParticleLocation_fn, prepareCollisionCache_fn, getCollisionWorldBlock_fn, flushCollidingContraptionBlocks_fn, prepareLogBreakTransaction_fn, retryLogBreak_fn, probeContraptionFragileContacts_fn, collectContraptionFragileProbes_fn, tickDecay_fn, breakContraptionBlocks_fn, queueFragileWorldBlock_fn, queueWorldBlockBreak_fn, notifyWorldBlocksChanged_fn, queueFragileWorldBlockAtPoint_fn, canBreakWorldBlock_fn, requireChestStorageController_fn, settleChestStorages_fn;
+var _activeTreeTickBuffer, _chunkReadabilityCache, _collisionEffectKeys, _collisionWorldBlockCache, _damageTreeBuffer, _damageCooldownUntilTick, _fragileProbeCandidateMarks, _fragileProbeLocationsByDimension, _fragileProbeSampleBuffer, _pendingContraptionBlockBreaks, _pendingDetachedAttachments, _pendingLeafGroupBreaks, _pendingLogImpacts, _pendingSettlements, _pendingWorldBreaks, _persistenceSignatures, _managedVisualEntityIds, _managedVisualEntityIdsByContraption, _reportedRestoreFailures, _restoreRetryAfterTick, _dirtyContraptionStates, _dirtyContraptionStructures, _editJournals, _deletedContraptionIds, _persistedContraptionIds, _savedContraptions, _contraptionStores, _contraptions, _canBreakWorldLeaf, _chestStorage, _configureDimension, _crossDomain, _isDamageImmune, _onContraptionReplaced, _onWorldBlocksChanged, _manifestStore, _store, _initialized, _retryReadAt, _unreadableIds, _loadedVisualReconciledDimensions, _loadedVisualReconcileRetryTick, _collisionCacheTick, _nextContraptionId, _ContraptionLifecycle_instances, ensureTopologyIndex_fn, readTree_fn, getTreeStores_fn, clearPendingCollisionState_fn, requireBlockEffectSnapshot_fn, replaceTreeWithTopologyComponents_fn, applyPlayerEditInPlace_fn, applyTreeAttachmentStateUpdates_fn, emitPlayerEditBreakEffects_fn, handleIndexedWorldSensorCollision_fn, damageEntities_fn, damageTreeCandidates_fn, tickLavaExposure_fn, beginLavaDestruction_fn, tickSettlement_fn, settleTerminalChests_fn, settleTree_fn, tickCrossDomain_fn, deferSettlement_fn, restoreAvailableTrees_fn, finishSavedPendingLogBreak_fn, resolvePreparedSource_fn, queueSavedSettlement_fn, restoreState_fn, serializeTree_fn, refreshPersistenceSlice_fn, appendTreeEditJournal_fn, refreshTreeSnapshot_fn, materializeJournaledTree_fn, writeSave_fn, clearTreeDirtyState_fn, deleteTreeRecord_fn, restoreTreeRecordAfterFailedEdit_fn, discardUncommittedTree_fn, startReadyDetachedAttachmentJobs_fn, runDetachedAttachmentJob_fn, runDetachedAttachmentSynchronously_fn, persistDetachedAttachmentCursor_fn, finishDetachedAttachmentSettlement_fn, cancelDetachedAttachmentSettlement_fn, startReadySettlementJobs_fn, finishPendingSettlement_fn, trackContraptionVisuals_fn, refreshContraptionVisualTracking_fn, untrackContraptionVisuals_fn, reconcileLoadedVisuals_fn, reconcileSavedVisuals_fn, createContraptionId_fn, getActiveLeafPhysicsBudget_fn, pruneDamageState_fn, queueCollidingContraptionBlock_fn, queueContraptionBlock_fn, queueLeafGroup_fn, queueTreeLogImpact_fn, spawnCollisionParticles_fn, isLiquidParticleLocation_fn, prepareCollisionCache_fn, getCollisionWorldBlock_fn, flushCollidingContraptionBlocks_fn, prepareLogBreakTransaction_fn, retryLogBreak_fn, probeContraptionFragileContacts_fn, collectContraptionFragileProbes_fn, tickDecay_fn, breakContraptionBlocks_fn, queueFragileWorldBlock_fn, queueWorldBlockBreak_fn, notifyWorldBlocksChanged_fn, queueFragileWorldBlockAtPoint_fn, canBreakWorldBlock_fn, requireChestStorageController_fn, settleChestStorages_fn;
 var ContraptionLifecycle = class {
   constructor(options = {}) {
     __privateAdd(this, _ContraptionLifecycle_instances);
@@ -14810,6 +15370,8 @@ var ContraptionLifecycle = class {
     __privateAdd(this, _manifestStore);
     __privateAdd(this, _store);
     __privateAdd(this, _initialized, false);
+    __privateAdd(this, _retryReadAt, 0);
+    __privateAdd(this, _unreadableIds, /* @__PURE__ */ new Set());
     __privateAdd(this, _loadedVisualReconciledDimensions, /* @__PURE__ */ new Set());
     __privateAdd(this, _loadedVisualReconcileRetryTick, /* @__PURE__ */ new Map());
     __privateAdd(this, _collisionCacheTick, -1);
@@ -14830,45 +15392,34 @@ var ContraptionLifecycle = class {
   }
   initialize() {
     if (__privateGet(this, _initialized)) return;
+    const index = __privateGet(this, _manifestStore).read();
+    if (index.status === "missing") {
+      const target = __privateGet(this, _store).target;
+      try {
+        const keys = target.getDynamicPropertyIds?.();
+        const prefix = __privateGet(this, _store).prefix + "_";
+        if (!keys || keys.some((key) => key.startsWith(prefix) && !UNPUBLISHED_CHUNK.test(key.slice(prefix.length)))) return;
+      } catch {
+        return;
+      }
+    } else if (index.status !== "ok" || !isContraptionManifest(index.value)) return;
+    if (index.status === "ok") {
+      for (const id of index.value.contraptionIds) {
+        __privateGet(this, _persistedContraptionIds).add(id);
+        __privateMethod(this, _ContraptionLifecycle_instances, readTree_fn).call(this, id);
+      }
+    }
     __privateSet(this, _initialized, true);
-    const manifest = __privateGet(this, _manifestStore).load();
-    if (!isContraptionManifest(manifest)) {
-      __privateGet(this, _chestStorage)?.completeSavedBindingRegistration();
-      return;
-    }
-    for (const id of manifest.contraptionIds) {
-      __privateGet(this, _persistedContraptionIds).add(id);
-      const stores = __privateMethod(this, _ContraptionLifecycle_instances, getTreeStores_fn).call(this, id);
-      const structure = stores.structure.load();
-      const state = stores.state.load();
-      if (!structure || !state || structure.id !== id) {
-        __privateGet(this, _deletedContraptionIds).add(id);
-        continue;
-      }
-      let tree = { ...structure, ...state };
-      if (tree.editJournalSequence === void 0) tree.editJournalSequence = 0;
-      const journal = stores.journal.load();
-      if (journal) {
-        if (!isSerializedContraptionEditJournal(journal) || journal.id !== id) {
-          throw new Error(`Fallen tree ${id} has an invalid edit journal.`);
-        }
-        tree = applySerializedContraptionEditJournal(tree, journal);
-        __privateGet(this, _editJournals).set(id, journal);
-      }
-      if (!isSerializedContraption(tree)) {
-        __privateGet(this, _deletedContraptionIds).add(id);
-        continue;
-      }
-      if (tree.pendingLavaDestruction) {
-        __privateGet(this, _deletedContraptionIds).add(id);
-        continue;
-      }
-      __privateGet(this, _savedContraptions).set(id, tree);
-      __privateMethod(this, _ContraptionLifecycle_instances, requireChestStorageController_fn).call(this, tree.chestStorages);
-      __privateGet(this, _chestStorage)?.registerSavedBindings(id, tree.chestStorages);
-    }
-    __privateGet(this, _chestStorage)?.completeSavedBindingRegistration();
-    __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
+    __privateGet(this, _chestStorage)?.completeSavedBindingRegistration((owner) => {
+      if (__privateGet(this, _unreadableIds).size || __privateGet(this, _savedContraptions).has(owner) || __privateGet(this, _persistedContraptionIds).has(owner)) return false;
+      const stores = __privateMethod(this, _ContraptionLifecycle_instances, getTreeStores_fn).call(this, owner);
+      const index2 = __privateGet(this, _manifestStore).read();
+      if (index2.status === "failed" || index2.status === "ok" && (!isContraptionManifest(index2.value) || index2.value.contraptionIds.includes(owner))) return false;
+      return stores.structure.read().status === "missing" && stores.state.read().status === "missing" && stores.journal.read().status === "missing";
+    });
+  }
+  get hasLiveContraptions() {
+    return __privateGet(this, _contraptions).size > 0;
   }
   prepareLeafPhysicsPlan(snapshots, origin) {
     const leaves = createLeafPhysicsLeaves(snapshots, origin);
@@ -14886,12 +15437,17 @@ var ContraptionLifecycle = class {
   }
   allocateContraptionId() {
     this.initialize();
+    if (!__privateGet(this, _initialized)) throw new Error("Cannot allocate a tree while its manifest is unreadable.");
     return __privateMethod(this, _ContraptionLifecycle_instances, createContraptionId_fn).call(this);
   }
   register(contraption, snapshots, origin, options = { sleepTimeoutTicks: 60 }) {
     this.initialize();
+    if (!__privateGet(this, _initialized)) throw new Error("Cannot register a tree while its manifest is unreadable.");
     if (options.deferPersistence && options.sourceCommitted === false) {
       throw new Error("A deferred contraption registration must already own its source blocks.");
+    }
+    if (!options.deferPersistence && !__privateGet(this, _persistedContraptionIds).size && __privateGet(this, _manifestStore).saveWithResult({ contraptionIds: [] }) === "failed") {
+      throw new Error("Could not persist the initial contraption manifest.");
     }
     const leafPhysicsPlan = options.leafPhysicsPlan ?? createExactLeafPhysicsPlan(snapshots, origin);
     const detachedAttachments = (options.detachedAttachments ?? []).map((snapshot) => ({
@@ -14903,10 +15459,12 @@ var ContraptionLifecycle = class {
     const leaves = /* @__PURE__ */ new Map();
     const logs = /* @__PURE__ */ new Map();
     const snapshotsByLocation = /* @__PURE__ */ new Map();
+    let fullNests;
     for (const snapshot of snapshots) {
       const localLocation = subtract(snapshot.location, origin);
       const key = blockKey(localLocation);
       snapshotsByLocation.set(key, snapshot);
+      if (isFullNest(snapshot)) (fullNests ?? (fullNests = /* @__PURE__ */ new Map())).set(key, localLocation);
       if (snapshot.kind === "log") logs.set(key, localLocation);
       const fragileImpactSpeed = getContraptionFragileImpactSpeed(snapshot);
       if (fragileImpactSpeed === void 0) continue;
@@ -14963,6 +15521,7 @@ var ContraptionLifecycle = class {
       lastSafeBounds: contraption.body.getAabb(),
       lastSafePose: getBodyPose(contraption),
       fragileAttachments,
+      fullNests,
       leaves,
       leavesByDistance: createLeafDistanceBuckets(leaves),
       leafPhysicsPlan,
@@ -14997,7 +15556,7 @@ var ContraptionLifecycle = class {
       __privateMethod(this, _ContraptionLifecycle_instances, requireChestStorageController_fn).call(this, [...state.chestStorages.values()]);
       __privateGet(this, _chestStorage).bindContraption(state.id, contraption, [...state.chestStorages.values()]);
     }
-    __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, state, system5.currentTick, true, true);
+    __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, state, system6.currentTick, true, true);
     if (options.deferPersistence) return;
     __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
     if (!state.sourceCommitted && !__privateGet(this, _persistedContraptionIds).has(state.id)) {
@@ -15012,7 +15571,7 @@ var ContraptionLifecycle = class {
     const tree = __privateGet(this, _contraptions).get(contraption.id);
     if (!tree || tree.sourceCommitted) return;
     tree.sourceCommitted = true;
-    __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system5.currentTick, true);
+    __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system6.currentTick, true);
     __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
   }
   cancelRegistration(contraption) {
@@ -15066,7 +15625,7 @@ var ContraptionLifecycle = class {
         throw new Error(`Native death storage ${binding.storageId} does not match live tree ${ownerId}.`);
       }
       tree.chestStorages.delete(key);
-      __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system5.currentTick, true, true);
+      __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system6.currentTick, true, true);
       if (!__privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this)) {
         throw new Error(`Could not persist native death of chest storage ${binding.storageId}.`);
       }
@@ -15087,10 +15646,44 @@ var ContraptionLifecycle = class {
       throw new Error(`Could not persist native death of chest storage ${binding.storageId}.`);
     }
   }
+  useTreeItem(player, contraption, block) {
+    const tree = __privateGet(this, _contraptions).get(contraption.id);
+    if (!tree?.sourceCommitted || !contraption.isValid || tree.contraption !== contraption || !__privateGet(this, _persistedContraptionIds).has(tree.id) || contraption.getBlockAtLocalLocation(block.localLocation) !== block) return;
+    const snapshot = tree.snapshots.get(blockKey(block.localLocation));
+    const container = player.getComponent("minecraft:inventory")?.container;
+    const item = container?.getItem(player.selectedSlotIndex);
+    const action = treeItemAction(item?.typeId);
+    if (!snapshot || snapshot.typeId !== block.typeId || !container || !item || !action || !acceptsTreeItem(action, block)) return;
+    const next = changeTreeBlock(action, snapshot);
+    if (!next) return;
+    const origin = subtract(snapshot.location, block.localLocation);
+    const previous = { ...snapshot };
+    const previousBlock = { ...block, visual: block.visual && { ...block.visual } };
+    const variant = createContraptionBlock(next, origin);
+    let committed = false;
+    let changed;
+    try {
+      changed = contraption.setBlockVariant(variant);
+      if (!changed) return;
+      Object.assign(snapshot, next);
+      __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system6.currentTick, true, true);
+      committed = __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
+    } finally {
+      if (changed !== false && !committed) {
+        Object.assign(snapshot, previous);
+        contraption.setBlockVariant(previousBlock);
+        __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, tree, system6.currentTick, true, true);
+        __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
+      }
+    }
+    if (!committed) return;
+    if (isFullNest(previous)) tree.fullNests?.delete(blockKey(block.localLocation));
+    finishTreeItemAction(action, player, container, item, contraption.body.localPointToWorld(block.localLocation));
+  }
   /** Add one whitelisted ordinary block to an existing fragment contraption. */
   placeBlockForPlayerEdit(_player, itemStack, contraption, _supportBlock, placement, cardinalDirection) {
     this.initialize();
-    if (!isSupportedOrdinaryContraptionBlock(itemStack.typeId)) return false;
+    if (itemStack.typeId !== "minecraft:chest" || !isSupportedOrdinaryContraptionBlock(itemStack.typeId)) return false;
     const tree = __privateGet(this, _contraptions).get(contraption.id);
     if (!tree || tree.contraption !== contraption || !contraption.isValid) return false;
     if (!tree.sourceCommitted || !__privateGet(this, _persistedContraptionIds).has(tree.id)) {
@@ -15130,7 +15723,7 @@ var ContraptionLifecycle = class {
       __privateMethod(this, _ContraptionLifecycle_instances, refreshContraptionVisualTracking_fn).call(this, contraption);
       tree.snapshots.set(key, snapshot);
       tree.automaticLifecyclePaused = true;
-      const stagedState = updateSerializedContraptionState(previousSaved, tree, system5.currentTick);
+      const stagedState = updateSerializedContraptionState(previousSaved, tree, system6.currentTick);
       stagedState.automaticLifecyclePaused = true;
       __privateMethod(this, _ContraptionLifecycle_instances, appendTreeEditJournal_fn).call(this, tree, {
         additions: [{ block, chestStorage: storageBinding, snapshot }],
@@ -15287,7 +15880,7 @@ var ContraptionLifecycle = class {
     if (!hitBlock || !isTreeLog(hitBlock.typeId)) return collisionTypeId;
     if (getContraptionUprightness2(tree.contraption) >= DECAY_UPRIGHTNESS_THRESHOLD) return collisionTypeId;
     tree.decayProgress = 0;
-    tree.nextDecayTick = system5.currentTick + 1;
+    tree.nextDecayTick = system6.currentTick + 1;
     return collisionTypeId;
   }
   handleWaterEntry(event) {
@@ -15358,7 +15951,7 @@ var ContraptionLifecycle = class {
   }
   handleVisualEntityLoad(entity) {
     if (!isContraptionVisualEntity(entity)) return;
-    system5.run(() => {
+    system6.run(() => {
       if (!entity.isValid || __privateGet(this, _managedVisualEntityIds).has(entity.id)) return;
       for (const tree of __privateGet(this, _contraptions).values()) {
         if (!tree.contraption.isValid || !tree.contraption.hasVisualEntity(entity.id)) continue;
@@ -15372,8 +15965,18 @@ var ContraptionLifecycle = class {
     });
   }
   tick(currentTick) {
-    this.initialize();
-    const players = __privateGet(this, _crossDomain) ? world6.getAllPlayers() : [];
+    if (!__privateGet(this, _initialized) || __privateGet(this, _unreadableIds).size) {
+      if (currentTick >= __privateGet(this, _retryReadAt)) {
+        __privateSet(this, _retryReadAt, currentTick + RESTORE_RETRY_TICKS);
+        if (!__privateGet(this, _initialized)) this.initialize();
+        else {
+          for (const id of [...__privateGet(this, _unreadableIds)]) __privateMethod(this, _ContraptionLifecycle_instances, readTree_fn).call(this, id);
+          if (!__privateGet(this, _unreadableIds).size) __privateGet(this, _chestStorage)?.recheckOrphans();
+        }
+      }
+      if (!__privateGet(this, _initialized)) return;
+    }
+    const players = __privateGet(this, _crossDomain) ? world7.getAllPlayers() : [];
     if (__privateGet(this, _crossDomain)) __privateMethod(this, _ContraptionLifecycle_instances, reconcileLoadedVisuals_fn).call(this, players, currentTick);
     __privateGet(this, _collisionEffectKeys).clear();
     __privateGet(this, _collisionWorldBlockCache).clear();
@@ -15420,6 +16023,7 @@ var ContraptionLifecycle = class {
       if (integrityFailureReason) {
         __privateMethod(this, _ContraptionLifecycle_instances, settleTree_fn).call(this, tree);
         __privateGet(this, _contraptions).delete(id);
+        if (__privateGet(this, _restoreRetryAfterTick).has(tree.id)) continue;
         throw new Error(
           `Contraption ${tree.id} (runtime ${id}) settled after ${integrityFailureReason}.`
         );
@@ -15430,6 +16034,9 @@ var ContraptionLifecycle = class {
         continue;
       }
       if (lavaExposure === "pending") continue;
+      if (tree.sourceCommitted && tree.fullNests?.size && (currentTick + id) % HONEY_DRIP_INTERVAL_TICKS === 0) {
+        dripHoney(tree.contraption, tree.fullNests);
+      }
       activeTrees.push({ lavaExposure, tree });
     }
     __privateMethod(this, _ContraptionLifecycle_instances, probeContraptionFragileContacts_fn).call(this, activeTrees);
@@ -15497,6 +16104,8 @@ _onWorldBlocksChanged = new WeakMap();
 _manifestStore = new WeakMap();
 _store = new WeakMap();
 _initialized = new WeakMap();
+_retryReadAt = new WeakMap();
+_unreadableIds = new WeakMap();
 _loadedVisualReconciledDimensions = new WeakMap();
 _loadedVisualReconcileRetryTick = new WeakMap();
 _collisionCacheTick = new WeakMap();
@@ -15507,6 +16116,32 @@ ensureTopologyIndex_fn = function(tree) {
     tree.contraption.blocks,
     tree.playerEditRevision > 0
   ));
+};
+readTree_fn = function(id) {
+  const stores = __privateMethod(this, _ContraptionLifecycle_instances, getTreeStores_fn).call(this, id);
+  __privateGet(this, _unreadableIds).add(id);
+  try {
+    const structure = stores.structure.load();
+    const state = stores.state.load();
+    if (!structure || !state || structure.id !== id) return;
+    let tree = { ...structure, ...state };
+    tree.editJournalSequence ?? (tree.editJournalSequence = 0);
+    let journal = stores.journal.read();
+    if (journal.status === "missing") journal = stores.journal.read();
+    if (journal.status === "failed") return;
+    if (journal.status === "ok") {
+      if (!isSerializedContraptionEditJournal(journal.value) || journal.value.id !== id) return;
+      tree = applySerializedContraptionEditJournal(tree, journal.value);
+    }
+    if (!isSerializedContraption(tree) || tree.id !== id) return;
+    createChestStorageMap(tree.chestStorages);
+    __privateMethod(this, _ContraptionLifecycle_instances, requireChestStorageController_fn).call(this, tree.chestStorages);
+    __privateGet(this, _chestStorage)?.registerSavedBindings(id, tree.chestStorages);
+    if (journal.status === "ok") __privateGet(this, _editJournals).set(id, journal.value);
+    __privateGet(this, _savedContraptions).set(id, tree);
+    __privateGet(this, _unreadableIds).delete(id);
+  } catch {
+  }
 };
 getTreeStores_fn = function(id) {
   let stores = __privateGet(this, _contraptionStores).get(id);
@@ -15602,9 +16237,10 @@ replaceTreeWithTopologyComponents_fn = function(tree, stagedComponents, childSle
           runtimeRepresentation: createTreeLeafPhysicsRuntimeRepresentation(leafPhysicsPlan),
           velocity,
           visualEntityTags: [createContraptionVisualTag(childId, visualGeneration)]
-        });
+        }, contraption);
+        childContraption.inheritPoses(contraption);
         this.register(childContraption, componentSnapshots, sourceOrigin, {
-          chestStorages,
+          chestStorages: chestStorages.map((binding) => __privateGet(this, _chestStorage).prepareReplacementBinding(tree.id, binding)),
           deferPersistence: true,
           detachedAttachments: index === 0 ? remainingDetachedAttachments : void 0,
           initialSleepTicks,
@@ -15649,6 +16285,12 @@ replaceTreeWithTopologyComponents_fn = function(tree, stagedComponents, childSle
   }
   __privateGet(this, _contraptions).delete(contraption.id);
   __privateMethod(this, _ContraptionLifecycle_instances, clearPendingCollisionState_fn).call(this, contraption.id);
+  __privateMethod(this, _ContraptionLifecycle_instances, untrackContraptionVisuals_fn).call(this, contraption);
+  for (const staged of stagedTrees) {
+    if (!staged.contraption.commitSplitVisuals(contraption)) continue;
+    __privateMethod(this, _ContraptionLifecycle_instances, refreshContraptionVisualTracking_fn).call(this, staged.contraption);
+    __privateMethod(this, _ContraptionLifecycle_instances, refreshTreeSnapshot_fn).call(this, staged, system6.currentTick, true);
+  }
   const storageReplacements = stagedTrees.map((staged) => ({
     contraption: staged.contraption,
     bindings: [...staged.chestStorages.values()],
@@ -15662,14 +16304,16 @@ replaceTreeWithTopologyComponents_fn = function(tree, stagedComponents, childSle
     __privateMethod(this, _ContraptionLifecycle_instances, requireChestStorageController_fn).call(this, [...tree.chestStorages.values()]);
     __privateGet(this, _chestStorage).replaceContraptionStorages(tree.id, contraption, storageReplacements);
   }
-  __privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, tree.id, removedChestStorages, dimension, (localLocation) => body.localPointToWorld(localLocation));
-  __privateMethod(this, _ContraptionLifecycle_instances, untrackContraptionVisuals_fn).call(this, contraption);
-  contraption.remove();
-  (_a = __privateGet(this, _onContraptionReplaced)) == null ? void 0 : _a.call(
-    this,
-    contraption,
-    stagedTrees.map((staged) => staged.contraption)
+  if (removedChestStorages.length) __privateGet(this, _chestStorage).settleRemovedStorages(
+    tree.id,
+    removedChestStorages,
+    dimension,
+    (localLocation) => body.localPointToWorld(localLocation)
   );
+  const children = stagedTrees.map((staged) => staged.contraption);
+  (_a = __privateGet(this, _onContraptionReplaced)) == null ? void 0 : _a.call(this, contraption, children);
+  if (children.length) contraption.retireAfterSplit(children);
+  else contraption.remove();
   return stagedTrees;
 };
 /**
@@ -15677,7 +16321,7 @@ replaceTreeWithTopologyComponents_fn = function(tree, stagedComponents, childSle
  * affected live blocks. This keeps the current fragment entities and pose.
  */
 applyPlayerEditInPlace_fn = function(tree, component, logCount, initialSleepTicks, breakEffects, attachmentStateUpdates) {
-  const currentTick = system5.currentTick;
+  const currentTick = system6.currentTick;
   const remainingKeys = new Set(
     component.blocks.map((block) => blockKey(block.localLocation))
   );
@@ -15751,12 +16395,18 @@ applyPlayerEditInPlace_fn = function(tree, component, logCount, initialSleepTick
   topologyIndex.markCanonicalSingleComponent();
   __privateMethod(this, _ContraptionLifecycle_instances, refreshContraptionVisualTracking_fn).call(this, tree.contraption);
   __privateMethod(this, _ContraptionLifecycle_instances, applyTreeAttachmentStateUpdates_fn).call(this, tree, attachmentStateUpdates);
-  __privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, tree.id, removedChestStorages, tree.contraption.body.dimension.dimension, (localLocation) => tree.contraption.body.localPointToWorld(localLocation));
+  if (removedChestStorages.length) __privateGet(this, _chestStorage).settleRemovedStorages(
+    tree.id,
+    removedChestStorages,
+    tree.contraption.body.dimension.dimension,
+    (localLocation) => tree.contraption.body.localPointToWorld(localLocation)
+  );
   tree.chestStorages = createChestStorageMap(remainingChestStorages);
   for (const removedBlock of removed) {
     const key = blockKey(removedBlock.localLocation);
     tree.logs.delete(key);
     tree.fragileAttachments.delete(key);
+    tree.fullNests?.delete(key);
     const leaf = tree.leaves.get(key);
     if (leaf) {
       tree.leaves.delete(key);
@@ -15832,6 +16482,7 @@ emitPlayerEditBreakEffects_fn = function(dimension, foliageTint, effects) {
       foliageTint,
       { kind: "destruct", profile: BLOCK_BREAK_PARTICLE_PROFILE }
     );
+    if (mineOccupiedNest(dimension, effect.snapshot, effect.position, effect.tool)) continue;
     spawnPermutationDrops(dimension, effect.snapshot, effect.position, effect.tool);
     spawnBeeNestBees(dimension, effect.snapshot, effect.position, void 0, /* @__PURE__ */ new Set());
   }
@@ -15867,7 +16518,7 @@ handleIndexedWorldSensorCollision_fn = function(event, hits) {
   }
   const tree = __privateGet(this, _contraptions).get(event.body.id);
   if (!tree) return worldHit?.typeId;
-  __privateMethod(this, _ContraptionLifecycle_instances, queueTreeLogImpact_fn).call(this, tree, representative.impactSpeed, representative.point);
+  for (const hit of hits) __privateMethod(this, _ContraptionLifecycle_instances, queueTreeLogImpact_fn).call(this, tree, hit.impactSpeed, hit.point);
   let representativeTreeHit;
   let decayHit;
   for (const hit of strongestByCollisionTag.values()) {
@@ -15880,7 +16531,7 @@ handleIndexedWorldSensorCollision_fn = function(event, hits) {
   const collisionTypeId = worldHit?.typeId ?? representativeTreeHit?.typeId;
   if (tree.decayProgress < 0 && decayHit && getContraptionUprightness2(tree.contraption) < DECAY_UPRIGHTNESS_THRESHOLD) {
     tree.decayProgress = 0;
-    tree.nextDecayTick = system5.currentTick + 1;
+    tree.nextDecayTick = system6.currentTick + 1;
   }
   return collisionTypeId;
 };
@@ -16025,8 +16676,11 @@ beginLavaDestruction_fn = function(tree, currentTick) {
   const soundLocation = { ...tree.contraption.body.location };
   const blockCount = tree.contraption.blocks.length;
   const foliageTint = tree.contraption.foliageTint;
-  __privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, tree.id, [...tree.chestStorages.values()], dimension, (localLocation) => tree.contraption.body.localPointToWorld(localLocation));
+  if (!__privateMethod(this, _ContraptionLifecycle_instances, settleTerminalChests_fn).call(this, tree, dimension)) return true;
   tree.chestStorages.clear();
+  for (const [key, snapshot] of tree.snapshots) {
+    if (snapshot.nestStructure) releaseNest(dimension, snapshot, tree.contraption.body.localPointToWorld(parseBlockKey(key)));
+  }
   __privateMethod(this, _ContraptionLifecycle_instances, untrackContraptionVisuals_fn).call(this, tree.contraption);
   try {
     tree.contraption.remove();
@@ -16078,6 +16732,18 @@ tickSettlement_fn = function(tree) {
   if (tree.sleepTicks < tree.sleepTimeoutTicks) return false;
   return __privateMethod(this, _ContraptionLifecycle_instances, settleTree_fn).call(this, tree);
 };
+/** Called only after pendingSettlement or pendingLavaDestruction is durable.
+ * Retire the live body but keep the claims and retry from that exact record. */
+settleTerminalChests_fn = function(tree, dimension) {
+  if (!tree.chestStorages.size) return true;
+  const { contraption } = tree;
+  if (__privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, tree.id, [...tree.chestStorages.values()], dimension, (cell) => contraption.body.localPointToWorld(cell))) return true;
+  __privateGet(this, _chestStorage).rollbackContraptionBinding(tree.id, contraption);
+  __privateMethod(this, _ContraptionLifecycle_instances, untrackContraptionVisuals_fn).call(this, contraption);
+  contraption.remove();
+  __privateMethod(this, _ContraptionLifecycle_instances, clearPendingCollisionState_fn).call(this, contraption.id);
+  return false;
+};
 settleTree_fn = function(tree) {
   const dimension = tree.contraption.body.dimension.dimension;
   __privateMethod(this, _ContraptionLifecycle_instances, cancelDetachedAttachmentSettlement_fn).call(this, tree.id);
@@ -16101,7 +16767,7 @@ settleTree_fn = function(tree) {
     });
   }
   const soundLocation = tree.contraption.body.location;
-  const saved = __privateMethod(this, _ContraptionLifecycle_instances, serializeTree_fn).call(this, tree, system5.currentTick);
+  const saved = __privateMethod(this, _ContraptionLifecycle_instances, serializeTree_fn).call(this, tree, system6.currentTick);
   saved.pendingSettlement = true;
   __privateGet(this, _savedContraptions).set(tree.id, saved);
   __privateGet(this, _dirtyContraptionStates).add(tree.id);
@@ -16110,7 +16776,7 @@ settleTree_fn = function(tree) {
   if (!__privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this)) {
     throw new Error(`Could not persist pending settlement for contraption ${tree.id}.`);
   }
-  __privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, tree.id, [...tree.chestStorages.values()], dimension, (localLocation) => tree.contraption.body.localPointToWorld(localLocation));
+  if (!__privateMethod(this, _ContraptionLifecycle_instances, settleTerminalChests_fn).call(this, tree, dimension)) return true;
   if (tree.chestStorages.size > 0) {
     tree.chestStorages.clear();
     saved.chestStorages = [];
@@ -16199,7 +16865,7 @@ restoreAvailableTrees_fn = function(players, currentTick) {
     if (activeIds.has(saved.id) || __privateGet(this, _pendingSettlements).has(saved.id) || currentTick < (__privateGet(this, _restoreRetryAfterTick).get(saved.id) ?? 0) || !hasNearbyPlayer(saved, players)) continue;
     let dimension;
     try {
-      dimension = world6.getDimension(saved.dimensionId);
+      dimension = world7.getDimension(saved.dimensionId);
     } catch {
       continue;
     }
@@ -16213,6 +16879,18 @@ restoreAvailableTrees_fn = function(players, currentTick) {
       continue;
     }
     __privateGet(this, _restoreRetryAfterTick).delete(saved.id);
+    if (saved.pendingLavaDestruction) {
+      try {
+        if (!__privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, saved.id, saved.chestStorages, dimension, (cell) => savedLocalPointToWorld(saved, cell), currentTick)) continue;
+        for (const entry of saved.snapshots) {
+          if (entry.snapshot.nestStructure) releaseNest(dimension, entry.snapshot, savedLocalPointToWorld(saved, entry.localLocation));
+        }
+        __privateMethod(this, _ContraptionLifecycle_instances, deleteTreeRecord_fn).call(this, saved.id);
+      } catch {
+        __privateGet(this, _restoreRetryAfterTick).set(saved.id, currentTick + RESTORE_RETRY_TICKS);
+      }
+      continue;
+    }
     const preparedResolution = __privateMethod(this, _ContraptionLifecycle_instances, resolvePreparedSource_fn).call(this, saved, dimension);
     if (preparedResolution === "wait") {
       __privateGet(this, _restoreRetryAfterTick).set(saved.id, currentTick + RESTORE_RETRY_TICKS);
@@ -16229,7 +16907,7 @@ restoreAvailableTrees_fn = function(players, currentTick) {
     }
     if (pendingLogBreakResolution === "deleted") continue;
     if (preparedResolution === "settle" || saved.pendingSettlement) {
-      __privateMethod(this, _ContraptionLifecycle_instances, queueSavedSettlement_fn).call(this, saved, dimension);
+      __privateMethod(this, _ContraptionLifecycle_instances, queueSavedSettlement_fn).call(this, saved, dimension, currentTick);
       continue;
     }
     let contraption;
@@ -16294,16 +16972,16 @@ restoreAvailableTrees_fn = function(players, currentTick) {
   }
 };
 finishSavedPendingLogBreak_fn = function(saved, dimension) {
-  const pending = saved.pendingLogBreak;
-  if (!pending) return "complete";
-  const tagPrefix = `treephysics_log_break_${saved.id}_${pending.generation}`;
+  const pending2 = saved.pendingLogBreak;
+  if (!pending2) return "complete";
+  const tagPrefix = `treephysics_log_break_${saved.id}_${pending2.generation}`;
   const snapshots = new Map(saved.snapshots.map((entry) => [
     blockKey(entry.localLocation),
     entry.snapshot
   ]));
   const operations = [];
-  for (let index = 0; index < pending.keys.length; index++) {
-    const key = pending.keys[index];
+  for (let index = 0; index < pending2.keys.length; index++) {
+    const key = pending2.keys[index];
     const snapshot = snapshots.get(key);
     if (!snapshot) continue;
     const localLocation = parseBlockKey(key);
@@ -16360,7 +17038,7 @@ finishSavedPendingLogBreak_fn = function(saved, dimension) {
   const previousLeafBreakGroups = saved.leafPhysics.breakGroups;
   const previousLogBreakGroups = saved.logBreakage.breakGroups;
   const previousSleepTimeoutTicks = saved.sleepTimeoutTicks;
-  const removedKeys = new Set(pending.keys);
+  const removedKeys = new Set(pending2.keys);
   const remainingKeys = new Set(
     saved.blocks.map((block) => blockKey(block.localLocation)).filter((key) => !removedKeys.has(key))
   );
@@ -16376,7 +17054,7 @@ finishSavedPendingLogBreak_fn = function(saved, dimension) {
     ...group,
     keys: group.keys.filter((location) => remainingKeys.has(blockKey(location)))
   })).filter((group) => group.keys.length > 0);
-  saved.sleepTimeoutTicks = pending.sleepTimeoutTicks;
+  saved.sleepTimeoutTicks = pending2.sleepTimeoutTicks;
   saved.pendingLogBreak = void 0;
   const hasRemainingLogs = saved.snapshots.some((entry) => entry.snapshot.kind === "log");
   if (saved.blocks.length === 0 || !hasRemainingLogs) {
@@ -16397,7 +17075,7 @@ finishSavedPendingLogBreak_fn = function(saved, dimension) {
   saved.leafPhysics.breakGroups = previousLeafBreakGroups;
   saved.logBreakage.breakGroups = previousLogBreakGroups;
   saved.sleepTimeoutTicks = previousSleepTimeoutTicks;
-  saved.pendingLogBreak = pending;
+  saved.pendingLogBreak = pending2;
   return "retry";
 };
 resolvePreparedSource_fn = function(saved, dimension) {
@@ -16415,6 +17093,13 @@ resolvePreparedSource_fn = function(saved, dimension) {
       if (block.typeId === entry.snapshot.typeId) matchingKeys.add(key);
       else if (block.isAir) airKeys.add(key);
       else conflictingKeys.add(key);
+    }
+    if (!airKeys.size || conflictingKeys.size) {
+      for (const entry of sourceEntries) {
+        if (!entry.snapshot.nestStructure) continue;
+        if (airKeys.size && !conflictingKeys.has(blockKey(entry.localLocation))) continue;
+        if (!discardPreparedNest(entry.snapshot)) return "wait";
+      }
     }
   } catch {
     return "wait";
@@ -16457,11 +17142,11 @@ resolvePreparedSource_fn = function(saved, dimension) {
   __privateGet(this, _dirtyContraptionStructures).add(saved.id);
   return "settle";
 };
-queueSavedSettlement_fn = function(saved, dimension) {
+queueSavedSettlement_fn = function(saved, dimension, currentTick) {
   if (__privateGet(this, _pendingSettlements).has(saved.id)) return;
   const wasPending = saved.pendingSettlement === true;
   if (saved.chestStorages.length > 0) {
-    __privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, saved.id, saved.chestStorages, dimension, (localLocation) => savedLocalPointToWorld(saved, localLocation));
+    if (!__privateMethod(this, _ContraptionLifecycle_instances, settleChestStorages_fn).call(this, saved.id, saved.chestStorages, dimension, (localLocation) => savedLocalPointToWorld(saved, localLocation), currentTick)) return;
     saved.chestStorages = [];
     __privateGet(this, _dirtyContraptionStructures).add(saved.id);
     if (!__privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this)) {
@@ -16526,12 +17211,15 @@ restoreState_fn = function(contraption, saved, currentTick, leafPhysicsPlan, log
     if (snapshot.kind === "log") logs.set(key, parseBlockKey(key));
   }
   const fragileAttachments = /* @__PURE__ */ new Map();
+  let fullNests;
   for (const [key, snapshot] of snapshots) {
     const impactSpeed = getContraptionFragileImpactSpeed(snapshot);
     if (impactSpeed === void 0 || snapshot.kind === "leaf") continue;
+    const localLocation = parseBlockKey(key);
+    if (isFullNest(snapshot)) (fullNests ?? (fullNests = /* @__PURE__ */ new Map())).set(key, localLocation);
     fragileAttachments.set(key, {
       fragileImpactSpeed: impactSpeed,
-      localLocation: parseBlockKey(key),
+      localLocation,
       snapshot
     });
   }
@@ -16551,6 +17239,7 @@ restoreState_fn = function(contraption, saved, currentTick, leafPhysicsPlan, log
     })),
     editJournalSequence: saved.editJournalSequence,
     fragileAttachments,
+    fullNests,
     fragileProbeCursor: Math.max(0, Math.floor(saved.fragileProbeCursor)),
     id: saved.id,
     lastSafeBounds: contraption.body.getAabb(),
@@ -16636,7 +17325,7 @@ serializeTree_fn = function(tree, currentTick) {
       snapshot: cloneSnapshot(snapshot)
     })),
     velocity: { ...body.velocity },
-    visualEntityIds: [...tree.contraption.visualEntityIds],
+    visualEntityIds: [...tree.contraption.savedVisualEntityIds],
     visualGeneration: tree.visualGeneration,
     worldLeafProbeCursor: tree.worldLeafProbeCursor
   };
@@ -16656,7 +17345,7 @@ appendTreeEditJournal_fn = function(tree, edit) {
   if (previousSequence !== void 0 && previousSequence !== tree.editJournalSequence) {
     throw new Error(`Fallen tree ${tree.id} edit journal sequence diverged from runtime state.`);
   }
-  const sequence = tree.editJournalSequence + 1;
+  const sequence2 = tree.editJournalSequence + 1;
   const entry = {
     additions: (edit.additions ?? []).map((addition) => ({
       block: cloneContraptionBlock(addition.block),
@@ -16669,9 +17358,9 @@ appendTreeEditJournal_fn = function(tree, edit) {
       snapshot: cloneSnapshot(entry2.snapshot)
     })),
     removedKeys: [...edit.removedKeys ?? []],
-    sequence,
+    sequence: sequence2,
     sleepTimeoutTicks: edit.sleepTimeoutTicks,
-    state: { ...edit.state, editJournalSequence: sequence }
+    state: { ...edit.state, editJournalSequence: sequence2 }
   };
   const journal = {
     entries: [...previous?.entries ?? [], entry],
@@ -16682,7 +17371,7 @@ appendTreeEditJournal_fn = function(tree, edit) {
     throw new Error(`Could not persist edit journal for contraption ${tree.id}.`);
   }
   __privateGet(this, _editJournals).set(tree.id, journal);
-  tree.editJournalSequence = sequence;
+  tree.editJournalSequence = sequence2;
   __privateGet(this, _persistenceSignatures).delete(tree.id);
 };
 refreshTreeSnapshot_fn = function(tree, currentTick, force = false, structureChanged = false) {
@@ -16699,12 +17388,13 @@ refreshTreeSnapshot_fn = function(tree, currentTick, force = false, structureCha
 materializeJournaledTree_fn = function(tree) {
   const saved = __privateGet(this, _savedContraptions).get(tree.id);
   if (!saved || !__privateGet(this, _editJournals).has(tree.id) || saved.editJournalSequence >= tree.editJournalSequence || !tree.contraption.isValid) return saved;
-  const materialized = __privateMethod(this, _ContraptionLifecycle_instances, serializeTree_fn).call(this, tree, system5.currentTick);
+  const materialized = __privateMethod(this, _ContraptionLifecycle_instances, serializeTree_fn).call(this, tree, system6.currentTick);
   __privateGet(this, _savedContraptions).set(tree.id, materialized);
   __privateGet(this, _persistenceSignatures).delete(tree.id);
   return materialized;
 };
 writeSave_fn = function(requiredNewIds) {
+  if (!__privateGet(this, _initialized)) return false;
   for (const id of __privateGet(this, _dirtyContraptionStates)) {
     if (__privateGet(this, _editJournals).has(id)) __privateGet(this, _dirtyContraptionStructures).add(id);
   }
@@ -16730,6 +17420,7 @@ writeSave_fn = function(requiredNewIds) {
       }
     }
   }
+  if (durableIds.size !== dirtyIds.size) return false;
   if (requiredNewIds && [...requiredNewIds].some((id) => !durableIds.has(id) && !__privateGet(this, _persistedContraptionIds).has(id))) return false;
   const nextPersistedIds = new Set(__privateGet(this, _persistedContraptionIds));
   for (const id of durableIds) nextPersistedIds.add(id);
@@ -16809,11 +17500,11 @@ discardUncommittedTree_fn = function(tree) {
 startReadyDetachedAttachmentJobs_fn = function(currentTick) {
   for (const tree of __privateGet(this, _contraptions).values()) {
     if (!tree.sourceCommitted || tree.detachedAttachments.length === 0) continue;
-    let pending = __privateGet(this, _pendingDetachedAttachments).get(tree.id);
-    if (!pending) {
+    let pending2 = __privateGet(this, _pendingDetachedAttachments).get(tree.id);
+    if (!pending2) {
       const operations = [];
       appendDetachedAttachmentOperations(operations, tree.detachedAttachments, 0);
-      pending = {
+      pending2 = {
         cursor: Math.min(tree.detachedAttachmentCursor, operations.length),
         deadlineTick: currentTick + SETTLEMENT_MAX_TICKS,
         deduplicate: true,
@@ -16827,132 +17518,132 @@ startReadyDetachedAttachmentJobs_fn = function(currentTick) {
         started: false,
         tree
       };
-      __privateGet(this, _pendingDetachedAttachments).set(tree.id, pending);
+      __privateGet(this, _pendingDetachedAttachments).set(tree.id, pending2);
     }
-    if (pending.started || __privateGet(this, _dirtyContraptionStates).has(tree.id) || __privateGet(this, _dirtyContraptionStructures).has(tree.id) || !__privateGet(this, _persistedContraptionIds).has(tree.id)) continue;
-    if (pending.cursor >= pending.operations.length) {
-      __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending);
+    if (pending2.started || __privateGet(this, _dirtyContraptionStates).has(tree.id) || __privateGet(this, _dirtyContraptionStructures).has(tree.id) || !__privateGet(this, _persistedContraptionIds).has(tree.id)) continue;
+    if (pending2.cursor >= pending2.operations.length) {
+      __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending2);
       continue;
     }
-    pending.started = true;
+    pending2.started = true;
     try {
-      system5.runJob(__privateMethod(this, _ContraptionLifecycle_instances, runDetachedAttachmentJob_fn).call(this, pending));
+      system6.runJob(__privateMethod(this, _ContraptionLifecycle_instances, runDetachedAttachmentJob_fn).call(this, pending2));
     } catch {
-      __privateMethod(this, _ContraptionLifecycle_instances, runDetachedAttachmentSynchronously_fn).call(this, pending);
+      __privateMethod(this, _ContraptionLifecycle_instances, runDetachedAttachmentSynchronously_fn).call(this, pending2);
     }
   }
 };
-runDetachedAttachmentJob_fn = function* (pending) {
+runDetachedAttachmentJob_fn = function* (pending2) {
   let lastWorkTick = -1;
-  while (pending.cursor < pending.operations.length) {
-    if (__privateGet(this, _pendingDetachedAttachments).get(pending.id) !== pending) return;
-    const currentTick = system5.currentTick;
+  while (pending2.cursor < pending2.operations.length) {
+    if (__privateGet(this, _pendingDetachedAttachments).get(pending2.id) !== pending2) return;
+    const currentTick = system6.currentTick;
     if (currentTick === lastWorkTick) {
       yield;
       continue;
     }
     lastWorkTick = currentTick;
-    const remainingTicks = Math.max(1, pending.deadlineTick - currentTick + 1);
+    const remainingTicks = Math.max(1, pending2.deadlineTick - currentTick + 1);
     const batchSize = Math.max(
       1,
-      Math.ceil((pending.operations.length - pending.cursor) / remainingTicks)
+      Math.ceil((pending2.operations.length - pending2.cursor) / remainingTicks)
     );
-    const end = Math.min(pending.operations.length, pending.cursor + batchSize);
-    while (pending.cursor < end) {
+    const end = Math.min(pending2.operations.length, pending2.cursor + batchSize);
+    while (pending2.cursor < end) {
       const groupEnd = Math.min(
-        pending.operations.length,
-        pending.cursor + SETTLEMENT_OPERATION_GROUP_SIZE
+        pending2.operations.length,
+        pending2.cursor + SETTLEMENT_OPERATION_GROUP_SIZE
       );
       spawnSettlementOperations(
-        pending,
-        pending.operations.slice(pending.cursor, groupEnd)
+        pending2,
+        pending2.operations.slice(pending2.cursor, groupEnd)
       );
-      pending.cursor = groupEnd;
+      pending2.cursor = groupEnd;
     }
-    __privateMethod(this, _ContraptionLifecycle_instances, persistDetachedAttachmentCursor_fn).call(this, pending);
-    if (pending.cursor < pending.operations.length || __privateGet(this, _dirtyContraptionStates).has(pending.id)) yield;
+    __privateMethod(this, _ContraptionLifecycle_instances, persistDetachedAttachmentCursor_fn).call(this, pending2);
+    if (pending2.cursor < pending2.operations.length || __privateGet(this, _dirtyContraptionStates).has(pending2.id)) yield;
   }
-  if (__privateGet(this, _pendingDetachedAttachments).get(pending.id) !== pending) return;
-  if (__privateGet(this, _dirtyContraptionStates).has(pending.id)) {
+  if (__privateGet(this, _pendingDetachedAttachments).get(pending2.id) !== pending2) return;
+  if (__privateGet(this, _dirtyContraptionStates).has(pending2.id)) {
     __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
-    if (__privateGet(this, _dirtyContraptionStates).has(pending.id)) {
-      pending.started = false;
+    if (__privateGet(this, _dirtyContraptionStates).has(pending2.id)) {
+      pending2.started = false;
       return;
     }
   }
-  __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending);
+  __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending2);
 };
-runDetachedAttachmentSynchronously_fn = function(pending) {
-  while (pending.cursor < pending.operations.length) {
+runDetachedAttachmentSynchronously_fn = function(pending2) {
+  while (pending2.cursor < pending2.operations.length) {
     const groupEnd = Math.min(
-      pending.operations.length,
-      pending.cursor + SETTLEMENT_OPERATION_GROUP_SIZE
+      pending2.operations.length,
+      pending2.cursor + SETTLEMENT_OPERATION_GROUP_SIZE
     );
     spawnSettlementOperations(
-      pending,
-      pending.operations.slice(pending.cursor, groupEnd)
+      pending2,
+      pending2.operations.slice(pending2.cursor, groupEnd)
     );
-    pending.cursor = groupEnd;
+    pending2.cursor = groupEnd;
   }
-  __privateMethod(this, _ContraptionLifecycle_instances, persistDetachedAttachmentCursor_fn).call(this, pending);
-  if (__privateGet(this, _dirtyContraptionStates).has(pending.id)) {
-    pending.started = false;
+  __privateMethod(this, _ContraptionLifecycle_instances, persistDetachedAttachmentCursor_fn).call(this, pending2);
+  if (__privateGet(this, _dirtyContraptionStates).has(pending2.id)) {
+    pending2.started = false;
     return;
   }
-  __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending);
+  __privateMethod(this, _ContraptionLifecycle_instances, finishDetachedAttachmentSettlement_fn).call(this, pending2);
 };
-persistDetachedAttachmentCursor_fn = function(pending) {
-  pending.tree.detachedAttachmentCursor = pending.cursor;
-  const saved = __privateMethod(this, _ContraptionLifecycle_instances, materializeJournaledTree_fn).call(this, pending.tree);
+persistDetachedAttachmentCursor_fn = function(pending2) {
+  pending2.tree.detachedAttachmentCursor = pending2.cursor;
+  const saved = __privateMethod(this, _ContraptionLifecycle_instances, materializeJournaledTree_fn).call(this, pending2.tree);
   if (!saved) return;
-  saved.detachedAttachmentCursor = pending.cursor;
-  __privateGet(this, _dirtyContraptionStates).add(pending.id);
+  saved.detachedAttachmentCursor = pending2.cursor;
+  __privateGet(this, _dirtyContraptionStates).add(pending2.id);
   __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
 };
-finishDetachedAttachmentSettlement_fn = function(pending) {
-  if (__privateGet(this, _dirtyContraptionStates).has(pending.id) || __privateGet(this, _dirtyContraptionStructures).has(pending.id)) {
-    pending.started = false;
+finishDetachedAttachmentSettlement_fn = function(pending2) {
+  if (__privateGet(this, _dirtyContraptionStates).has(pending2.id) || __privateGet(this, _dirtyContraptionStructures).has(pending2.id)) {
+    pending2.started = false;
     return;
   }
-  const saved = __privateMethod(this, _ContraptionLifecycle_instances, materializeJournaledTree_fn).call(this, pending.tree);
+  const saved = __privateMethod(this, _ContraptionLifecycle_instances, materializeJournaledTree_fn).call(this, pending2.tree);
   if (!saved) {
-    __privateGet(this, _pendingDetachedAttachments).delete(pending.id);
+    __privateGet(this, _pendingDetachedAttachments).delete(pending2.id);
     return;
   }
-  if (pending.tree.detachedAttachments.length > 0 || saved.detachedAttachments.length > 0) {
+  if (pending2.tree.detachedAttachments.length > 0 || saved.detachedAttachments.length > 0) {
     saved.detachedAttachments = [];
-    __privateGet(this, _dirtyContraptionStructures).add(pending.id);
-    __privateGet(this, _persistenceSignatures).delete(pending.id);
+    __privateGet(this, _dirtyContraptionStructures).add(pending2.id);
+    __privateGet(this, _persistenceSignatures).delete(pending2.id);
     __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
-    if (__privateGet(this, _dirtyContraptionStructures).has(pending.id)) {
-      pending.started = false;
+    if (__privateGet(this, _dirtyContraptionStructures).has(pending2.id)) {
+      pending2.started = false;
       return;
     }
-    pending.tree.detachedAttachments = [];
+    pending2.tree.detachedAttachments = [];
   }
-  pending.tree.detachedAttachmentCursor = 0;
-  __privateGet(this, _pendingDetachedAttachments).delete(pending.id);
+  pending2.tree.detachedAttachmentCursor = 0;
+  __privateGet(this, _pendingDetachedAttachments).delete(pending2.id);
 };
 cancelDetachedAttachmentSettlement_fn = function(id) {
   __privateGet(this, _pendingDetachedAttachments).delete(id);
 };
 startReadySettlementJobs_fn = function() {
-  for (const pending of __privateGet(this, _pendingSettlements).values()) {
-    if (__privateGet(this, _dirtyContraptionStates).has(pending.id) || __privateGet(this, _dirtyContraptionStructures).has(pending.id) || !__privateGet(this, _persistedContraptionIds).has(pending.id)) continue;
-    if (!pending.completed) {
-      spawnFinalSettlementBatch(pending);
-      pending.completed = true;
+  for (const pending2 of __privateGet(this, _pendingSettlements).values()) {
+    if (__privateGet(this, _dirtyContraptionStates).has(pending2.id) || __privateGet(this, _dirtyContraptionStructures).has(pending2.id) || !__privateGet(this, _persistedContraptionIds).has(pending2.id)) continue;
+    if (!pending2.completed) {
+      spawnFinalSettlementBatch(pending2);
+      pending2.completed = true;
     }
-    __privateMethod(this, _ContraptionLifecycle_instances, finishPendingSettlement_fn).call(this, pending);
+    __privateMethod(this, _ContraptionLifecycle_instances, finishPendingSettlement_fn).call(this, pending2);
   }
 };
-finishPendingSettlement_fn = function(pending) {
-  __privateMethod(this, _ContraptionLifecycle_instances, deleteTreeRecord_fn).call(this, pending.id);
+finishPendingSettlement_fn = function(pending2) {
+  __privateMethod(this, _ContraptionLifecycle_instances, deleteTreeRecord_fn).call(this, pending2.id);
   __privateMethod(this, _ContraptionLifecycle_instances, writeSave_fn).call(this);
-  if (__privateGet(this, _persistedContraptionIds).has(pending.id)) return;
-  __privateGet(this, _pendingSettlements).delete(pending.id);
+  if (__privateGet(this, _persistedContraptionIds).has(pending2.id)) return;
+  __privateGet(this, _pendingSettlements).delete(pending2.id);
   try {
-    pending.dimension.playSound("random.pop", pending.soundLocation, {
+    pending2.dimension.playSound("random.pop", pending2.soundLocation, {
       pitch: 0.6 + Math.random() * 1.6,
       volume: 0.25
     });
@@ -17007,7 +17698,7 @@ reconcileSavedVisuals_fn = function(saved, dimension) {
   try {
     for (const entityId of saved.visualEntityIds) {
       try {
-        const entity = world6.getEntity(entityId);
+        const entity = world7.getEntity(entityId);
         if (entity?.isValid && !__privateGet(this, _managedVisualEntityIds).has(entity.id)) entity.remove();
       } catch {
       }
@@ -17048,8 +17739,8 @@ reconcileSavedVisuals_fn = function(saved, dimension) {
 createContraptionId_fn = function() {
   let id;
   do {
-    id = `${Date.now().toString(36)}_${system5.currentTick.toString(36)}_${(__privateWrapper(this, _nextContraptionId)._++).toString(36)}`;
-  } while (__privateGet(this, _savedContraptions).has(id));
+    id = `${Date.now().toString(36)}_${system6.currentTick.toString(36)}_${(__privateWrapper(this, _nextContraptionId)._++).toString(36)}`;
+  } while (__privateGet(this, _savedContraptions).has(id) || __privateGet(this, _persistedContraptionIds).has(id));
   return id;
 };
 getActiveLeafPhysicsBudget_fn = function() {
@@ -17092,20 +17783,20 @@ queueContraptionBlock_fn = function(tree, key) {
     __privateMethod(this, _ContraptionLifecycle_instances, queueLeafGroup_fn).call(this, tree, leafGroup);
     return;
   }
-  let pending = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
-  if (!pending) {
-    pending = /* @__PURE__ */ new Set();
-    __privateGet(this, _pendingContraptionBlockBreaks).set(tree.contraption.id, pending);
+  let pending2 = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
+  if (!pending2) {
+    pending2 = /* @__PURE__ */ new Set();
+    __privateGet(this, _pendingContraptionBlockBreaks).set(tree.contraption.id, pending2);
   }
-  pending.add(key);
+  pending2.add(key);
 };
 queueLeafGroup_fn = function(tree, groupId) {
-  let pending = __privateGet(this, _pendingLeafGroupBreaks).get(tree.contraption.id);
-  if (!pending) {
-    pending = /* @__PURE__ */ new Set();
-    __privateGet(this, _pendingLeafGroupBreaks).set(tree.contraption.id, pending);
+  let pending2 = __privateGet(this, _pendingLeafGroupBreaks).get(tree.contraption.id);
+  if (!pending2) {
+    pending2 = /* @__PURE__ */ new Set();
+    __privateGet(this, _pendingLeafGroupBreaks).set(tree.contraption.id, pending2);
   }
-  pending.add(groupId);
+  pending2.add(groupId);
 };
 queueTreeLogImpact_fn = function(tree, impactSpeed, point) {
   if (!shouldBreakTreeLogs()) {
@@ -17121,8 +17812,8 @@ queueTreeLogImpact_fn = function(tree, impactSpeed, point) {
     localPoint
   );
   if (damage <= 0) return;
-  const pending = __privateGet(this, _pendingLogImpacts).get(tree.contraption.id);
-  if (pending && pending.damage >= damage) return;
+  const pending2 = __privateGet(this, _pendingLogImpacts).get(tree.contraption.id);
+  if (pending2 && pending2.damage >= damage) return;
   __privateGet(this, _pendingLogImpacts).set(tree.contraption.id, { damage, localPoint });
 };
 spawnCollisionParticles_fn = function(tree, event, worldHit, resolvedBlock) {
@@ -17174,18 +17865,18 @@ getCollisionWorldBlock_fn = function(dimension, location) {
   return block;
 };
 flushCollidingContraptionBlocks_fn = function(tree) {
-  const pending = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
+  const pending2 = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
   const pendingGroups = __privateGet(this, _pendingLeafGroupBreaks).get(tree.contraption.id);
   const queuedLogImpact = __privateGet(this, _pendingLogImpacts).get(tree.contraption.id);
   const pendingLogImpact = shouldBreakTreeLogs() ? queuedLogImpact : void 0;
   if (queuedLogImpact && !pendingLogImpact) {
     __privateGet(this, _pendingLogImpacts).delete(tree.contraption.id);
   }
-  if (!pending && !pendingGroups && !pendingLogImpact) return false;
+  if (!pending2 && !pendingGroups && !pendingLogImpact) return false;
   if (tree.pendingLogBreak) {
     const transactionKeys = new Set(tree.pendingLogBreak.keys);
     const deferredKeys = new Set(
-      [...pending ?? []].filter((key) => !transactionKeys.has(key))
+      [...pending2 ?? []].filter((key) => !transactionKeys.has(key))
     );
     if (deferredKeys.size > 0) {
       __privateGet(this, _pendingContraptionBlockBreaks).set(tree.contraption.id, deferredKeys);
@@ -17197,7 +17888,7 @@ flushCollidingContraptionBlocks_fn = function(tree) {
   }
   __privateMethod(this, _ContraptionLifecycle_instances, clearPendingCollisionState_fn).call(this, tree.contraption.id);
   const blocks = [];
-  const keys = new Set(pending);
+  const keys = new Set(pending2);
   for (const groupId of pendingGroups ?? []) {
     for (const key of tree.leafPhysicsPlan.breakGroups[groupId]?.keys ?? []) keys.add(key);
   }
@@ -17265,12 +17956,12 @@ prepareLogBreakTransaction_fn = function(tree, breakingKeys, currentTick) {
   return false;
 };
 retryLogBreak_fn = function(tree, keys) {
-  let pending = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
-  if (!pending) {
-    pending = /* @__PURE__ */ new Set();
-    __privateGet(this, _pendingContraptionBlockBreaks).set(tree.contraption.id, pending);
+  let pending2 = __privateGet(this, _pendingContraptionBlockBreaks).get(tree.contraption.id);
+  if (!pending2) {
+    pending2 = /* @__PURE__ */ new Set();
+    __privateGet(this, _pendingContraptionBlockBreaks).set(tree.contraption.id, pending2);
   }
-  for (const key of keys) pending.add(key);
+  for (const key of keys) pending2.add(key);
 };
 probeContraptionFragileContacts_fn = function(entries) {
   const samples = __privateGet(this, _fragileProbeSampleBuffer);
@@ -17446,7 +18137,7 @@ breakContraptionBlocks_fn = function(tree, blocks) {
       if (breakable) breaking.set(key, breakable);
     }
   }
-  if (fracturedLogs && !__privateMethod(this, _ContraptionLifecycle_instances, prepareLogBreakTransaction_fn).call(this, tree, new Set(breaking.keys()), system5.currentTick)) {
+  if (fracturedLogs && !__privateMethod(this, _ContraptionLifecycle_instances, prepareLogBreakTransaction_fn).call(this, tree, new Set(breaking.keys()), system6.currentTick)) {
     __privateMethod(this, _ContraptionLifecycle_instances, retryLogBreak_fn).call(this, tree, breaking.keys());
     return false;
   }
@@ -17488,6 +18179,7 @@ breakContraptionBlocks_fn = function(tree, blocks) {
     breakSoundTypeIds.push(fragile.snapshot.typeId);
     if (fragile.snapshot.kind === "log") tree.logs.delete(key);
     tree.fragileAttachments.delete(key);
+    tree.fullNests?.delete(key);
     const leaf = tree.leaves.get(key);
     if (leaf) {
       tree.leaves.delete(key);
@@ -17584,7 +18276,7 @@ breakContraptionBlocks_fn = function(tree, blocks) {
     const saved = __privateGet(this, _savedContraptions).get(tree.id);
     if (!saved) throw new Error(`Fallen tree ${tree.id} has no persisted source record.`);
     const state = splitSerializedContraption(
-      updateSerializedContraptionState(saved, tree, system5.currentTick)
+      updateSerializedContraptionState(saved, tree, system6.currentTick)
     ).state;
     __privateMethod(this, _ContraptionLifecycle_instances, appendTreeEditJournal_fn).call(this, tree, {
       additions: attachmentStateUpdates.map((update) => {
@@ -17641,7 +18333,7 @@ queueWorldBlockBreak_fn = function(physicsDimension, block) {
   if (__privateGet(this, _pendingWorldBreaks).has(key)) return;
   __privateGet(this, _pendingWorldBreaks).add(key);
   const expectedTypeId = block.typeId;
-  system5.run(() => {
+  system6.run(() => {
     __privateGet(this, _pendingWorldBreaks).delete(key);
     const current = safeGetBlock(dimension, location);
     if (!current || current.typeId !== expectedTypeId || !__privateMethod(this, _ContraptionLifecycle_instances, canBreakWorldBlock_fn).call(this, current)) return;
@@ -17677,10 +18369,25 @@ requireChestStorageController_fn = function(bindings) {
     throw new Error("Persisted chest storage exists without a configured storage controller.");
   }
 };
-settleChestStorages_fn = function(ownerId, bindings, dimension, resolveLocation) {
-  if (bindings.length === 0) return;
+settleChestStorages_fn = function(ownerId, bindings, dimension, resolveLocation, currentTick = system6.currentTick) {
+  if (bindings.length === 0) return true;
   __privateMethod(this, _ContraptionLifecycle_instances, requireChestStorageController_fn).call(this, bindings);
-  __privateGet(this, _chestStorage).settleStorages(ownerId, bindings, dimension, resolveLocation);
+  try {
+    __privateGet(this, _chestStorage).settleStorages(ownerId, bindings, dimension, resolveLocation);
+    return true;
+  } catch (error) {
+    const saved = __privateGet(this, _savedContraptions).get(ownerId);
+    if (!__privateGet(this, _chestStorage).isSettlementPending(error) || !(saved?.pendingSettlement || saved?.pendingLavaDestruction)) throw error;
+    if (error.completed.size) {
+      const remaining = saved.chestStorages.filter((binding) => !error.completed.has(binding.storageId));
+      if (remaining.length !== saved.chestStorages.length) {
+        saved.chestStorages = remaining;
+        __privateGet(this, _dirtyContraptionStructures).add(ownerId);
+      }
+    }
+    __privateGet(this, _restoreRetryAfterTick).set(ownerId, currentTick + RESTORE_RETRY_TICKS);
+    return false;
+  }
 };
 function remainingDetachedAttachmentSnapshots(tree) {
   return tree.detachedAttachments.slice(tree.detachedAttachmentCursor).map((entry) => cloneSnapshot(entry.snapshot));
@@ -17701,9 +18408,10 @@ function createChestStorageMap(bindings) {
     }
     const key = blockKey(binding.localLocation);
     if (result.has(key)) throw new RangeError(`Duplicate chest storage location ${key}.`);
-    if (!storageIds.add(binding.storageId)) {
+    if (storageIds.has(binding.storageId)) {
       throw new RangeError(`Duplicate chest storage ID ${binding.storageId}.`);
     }
+    storageIds.add(binding.storageId);
     result.set(key, cloneChestStorageBinding(binding));
   }
   return result;
@@ -17734,7 +18442,7 @@ function updateSerializedContraptionState(saved, tree, currentTick) {
     sleeping: body.isSleeping,
     sourceCommitted: tree.sourceCommitted,
     velocity: { ...body.velocity },
-    visualEntityIds: [...tree.contraption.visualEntityIds],
+    visualEntityIds: [...tree.contraption.savedVisualEntityIds],
     visualGeneration: tree.visualGeneration,
     worldLeafProbeCursor: tree.worldLeafProbeCursor
   };
@@ -18291,7 +18999,8 @@ var TREE_ATTACHMENT_CONTROLLER_COUNT_BY_FAMILY = {
   mangrove_roots: 2,
   muddy_mangrove_roots: 2,
   pale_hanging_moss: 2,
-  vine: 27
+  vine: 27,
+  shelf_mushroom: 2
 };
 var ATTACHMENT_PERFORMANCE_THRESHOLDS = {
   exact: { controllerCount: 384, fragmentCount: 16 },
@@ -18489,9 +19198,23 @@ function prepareTreeWorldRemoval(dimension, snapshots, onWorldBlocksChanged) {
       `Tree block changed at ${blockKey(snapshot.location)}: expected ${snapshot.typeId}, found ${block.typeId}.`
     );
   }
+  let committed = false;
   return {
+    captureNests() {
+      for (const { block, snapshot } of prepared) {
+        if (snapshot.typeId !== "minecraft:bee_nest") continue;
+        snapshot.states = block.permutation.getAllStates();
+        captureNest(dimension, snapshot);
+      }
+    },
+    cancel() {
+      if (!committed) for (const { snapshot } of prepared) discardNest(snapshot);
+    },
     snapshots: prepared.map((entry) => entry.snapshot),
-    commit: () => commitTreeWorldRemoval(dimension, prepared, onWorldBlocksChanged)
+    commit() {
+      commitTreeWorldRemoval(dimension, prepared, onWorldBlocksChanged);
+      committed = true;
+    }
   };
 }
 function commitTreeWorldRemoval(dimension, prepared, onWorldBlocksChanged) {
@@ -18532,14 +19255,16 @@ function restoreRemovedBlocks(dimension, snapshots) {
   for (const snapshot of snapshots) {
     const block = dimension.getBlock(snapshot.location);
     if (!block) continue;
-    block.setPermutation(BlockPermutation2.resolve(snapshot.typeId, { ...snapshot.states }));
+    if (!restoreNest(dimension, snapshot)) {
+      block.setPermutation(BlockPermutation2.resolve(snapshot.typeId, { ...snapshot.states }));
+    }
   }
 }
 
 // src/events/contraption/Piston.ts
 import {
-  system as system6,
-  world as world7
+  system as system7,
+  world as world8
 } from "@minecraft/server";
 var PISTON_PUSH_BLOCK_LIMIT = 12;
 var PISTON_CONTACT_MARGIN = 0.08;
@@ -18553,7 +19278,7 @@ var PISTON_MECHANISM_BLOCK_TYPE_IDS = /* @__PURE__ */ new Set([
   "minecraft:piston_head"
 ]);
 function installPistonContraptionPhysics(effects, markMovedBlock, onWorldBlocksChanged, onWorldBlockMoved) {
-  world7.afterEvents.pistonActivate.subscribe((event) => {
+  world8.afterEvents.pistonActivate.subscribe((event) => {
     const direction = getPistonDirection(event.block);
     if (!direction) return;
     const attachedLocations = getAttachedBlockLocations(event.piston);
@@ -18581,7 +19306,7 @@ function installPistonContraptionPhysics(effects, markMovedBlock, onWorldBlocksC
     if (event.isExpanding && onWorldBlockMoved) {
       movedBlockLocations.push(...attachedLocations);
       const movedLocations = deduplicateLocations2(movedBlockLocations);
-      system6.run(() => synchronizeMovedBlocks(
+      system7.run(() => synchronizeMovedBlocks(
         event.dimension,
         movedLocations,
         direction,
@@ -18600,7 +19325,7 @@ function installPistonContraptionPhysics(effects, markMovedBlock, onWorldBlocksC
         ])
       ]);
       notifyWorldBlocksChanged3(onWorldBlocksChanged, event.dimension, changedLocations);
-      system6.run(() => {
+      system7.run(() => {
         notifyWorldBlocksChanged3(onWorldBlocksChanged, event.dimension, changedLocations);
       });
     }
@@ -18827,6 +19552,7 @@ function createTreeBreakPlanFromTopology(brokenBlock, start, connectedLogs, conn
       return { recognized: true, plan: {
         breakLocation: { ...start.location },
         brokenTypeId: start.typeId,
+        horizontalCut: ["x", "z"].includes(String(start.states.pillar_axis ?? start.states["minecraft:pillar_axis"])),
         components: [],
         dimension: brokenBlock.dimension,
         rootsToRestore: [directRoot]
@@ -18880,6 +19606,7 @@ function createTreeBreakPlanFromTopology(brokenBlock, start, connectedLogs, conn
   return { recognized: true, plan: {
     breakLocation: { ...start.location },
     brokenTypeId: start.typeId,
+    horizontalCut: ["x", "z"].includes(String(start.states.pillar_axis ?? start.states["minecraft:pillar_axis"])),
     components: plannedComponents,
     dimension: brokenBlock.dimension,
     rootsToRestore
@@ -19375,10 +20102,19 @@ function collectAttachments(dimension, components, leaves, artificialRegistry, r
   for (const block of readBlock.capturedBlocks()) {
     if (block.kind !== "attachment") continue;
     let owner;
-    for (const offset2 of NEIGHBOR_OFFSETS) {
-      const sourceOwner = sourceOwners.get(blockKey(add(block.location, offset2)));
-      if (sourceOwner === void 0 || owner !== void 0 && owner <= sourceOwner) continue;
-      owner = sourceOwner;
+    if (block.typeId === "minecraft:shelf_mushroom") {
+      const host = shelfMushroomHost(block);
+      if (!host) continue;
+      owner = sourceOwners.get(blockKey(host));
+      if (owner === void 0) continue;
+      const log = readBlock(host);
+      if (log?.kind !== "log" || logFamily(log) !== "poplar") continue;
+    } else {
+      for (const offset2 of NEIGHBOR_OFFSETS) {
+        const sourceOwner = sourceOwners.get(blockKey(add(block.location, offset2)));
+        if (sourceOwner === void 0 || owner !== void 0 && owner <= sourceOwner) continue;
+        owner = sourceOwner;
+      }
     }
     if (owner === void 0 || artificialRegistry.has(dimension, block.location)) continue;
     const key = blockKey(block.location);
@@ -19544,62 +20280,24 @@ removeEntry_fn = function(entry) {
   }
 };
 
-// src/content/tree/felling/Speed.ts
-var LOG_HARDNESS = 2;
-var HARVEST_DIVISOR = 30;
-var AXE_SPEEDS = {
-  "minecraft:copper_axe": 5,
-  "minecraft:diamond_axe": 8,
-  "minecraft:golden_axe": 12,
-  "minecraft:iron_axe": 6,
-  "minecraft:netherite_axe": 9,
-  "minecraft:stone_axe": 4,
-  "minecraft:wooden_axe": 2
-};
-function getTreeFellingToolProfile(itemStack) {
-  let efficiencyLevel = 0;
-  try {
-    efficiencyLevel = itemStack?.getComponent("minecraft:enchantable")?.getEnchantment("minecraft:efficiency")?.level ?? 0;
-  } catch {
-  }
-  return {
-    efficiencyLevel: normalizeEfficiencyLevel(efficiencyLevel),
-    typeId: itemStack?.typeId
-  };
-}
-function getVanillaLogBreakTicks(profile) {
-  return getVanillaBlockBreakTicks(LOG_HARDNESS, profile);
-}
-function getVanillaBlockBreakTicks(hardness, profile) {
-  const axeSpeed = profile.typeId ? AXE_SPEEDS[profile.typeId] : void 0;
-  let speed = axeSpeed ?? 1;
-  if (axeSpeed !== void 0 && profile.efficiencyLevel > 0) {
-    speed += profile.efficiencyLevel * profile.efficiencyLevel + 1;
-  }
-  return Math.ceil(Math.max(0, hardness) * HARVEST_DIVISOR / speed);
-}
-function normalizeEfficiencyLevel(value) {
-  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
-}
-
 // src/content/player/Interaction.ts
 import {
   BlockTypes as BlockTypes2,
   EntitySwingSource,
-  GameMode as GameMode3,
+  GameMode as GameMode4,
   InputButton as InputButton2,
   InputMode as InputMode2,
-  system as system10,
-  world as world10
+  system as system12,
+  world as world12,
+  ItemStack as ItemStack3
 } from "@minecraft/server";
 
 // src/content/contraption/interaction/OutlineController.ts
 import {
-  BlockTypes,
-  GameMode as GameMode2,
+  GameMode as GameMode3,
   InputMode,
-  system as system8,
-  world as world8
+  system as system9,
+  world as world9
 } from "@minecraft/server";
 
 // src/render/outline/Geometry.ts
@@ -19880,7 +20578,8 @@ var EDITABLE_BLOCK_HARDNESS = {
   "minecraft:hanging_roots": 0.2,
   "minecraft:mangrove_propagule": 0.2,
   "minecraft:pale_hanging_moss": 0.2,
-  "minecraft:vine": 0.2
+  "minecraft:vine": 0.2,
+  "minecraft:shelf_mushroom": 0
 };
 
 // src/content/tree/felling/MiningProgress.ts
@@ -19906,7 +20605,7 @@ var MiningProgress = class {
     const previous = __privateGet(this, _progress).get(key);
     const state = previous && currentTick - previous.lastProgressTick <= PLAYER_EDIT_MINING_RESET_TICKS ? previous : { lastProgressTick: currentTick, progress: 0 };
     const previousStage = previous === state ? progressStage(state.progress) : -1;
-    state.progress += contributionTicks / normalizedTargetTicks;
+    state.progress += normalizedTargetTicks === 0 ? 1 : contributionTicks / normalizedTargetTicks;
     state.lastProgressTick = currentTick;
     if (state.progress >= 1 - COMPLETION_EPSILON) {
       __privateGet(this, _progress).delete(key);
@@ -19941,8 +20640,8 @@ var MiningProgress = class {
 _lastTouchSignalByPlayer = new WeakMap();
 _progress = new WeakMap();
 function normalizeTargetBreakTicks(value) {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RangeError("Tree-edit target break ticks must be a positive finite number.");
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError("Tree-edit target break ticks must be a non-negative finite number.");
   }
   return value;
 }
@@ -19962,7 +20661,7 @@ function progressStage(progress) {
 // src/content/contraption/interaction/TargetBlock.ts
 import {
   BlockPermutation as BlockPermutation3,
-  system as system7
+  system as system8
 } from "@minecraft/server";
 var INTERACTION_TARGET_BLOCK_TYPE_ID = "treephysics:interaction_target";
 var INTERACTION_TARGET_COMPONENT_ID = "treephysics:interaction_target_cleanup";
@@ -19988,7 +20687,7 @@ var InteractionTargetBlockController = class {
   start() {
     if (__privateGet(this, _started)) return;
     __privateSet(this, _started, true);
-    system7.beforeEvents.startup.subscribe((event) => {
+    system8.beforeEvents.startup.subscribe((event) => {
       event.blockComponentRegistry.registerCustomComponent(
         INTERACTION_TARGET_COMPONENT_ID,
         {
@@ -20251,59 +20950,6 @@ function targetCellKey(dimensionId, location) {
   return `${dimensionId}|${location.x},${location.y},${location.z}`;
 }
 
-// src/content/contraption/editing/Permissions.ts
-import {
-  GameMode
-} from "@minecraft/server";
-function canBreakContraptionBlock(gameMode, blockTypeId, itemIsSword, adventureCanDestroy) {
-  if (gameMode === GameMode.Spectator) return false;
-  if (gameMode === GameMode.Adventure) return blockListContains(adventureCanDestroy, blockTypeId);
-  return gameMode !== GameMode.Creative || !itemIsSword;
-}
-function canPlaceContraptionBlock(gameMode, supportBlockTypeId, adventureCanPlaceOn) {
-  if (gameMode === GameMode.Spectator) return false;
-  return gameMode !== GameMode.Adventure || blockListContains(adventureCanPlaceOn, supportBlockTypeId);
-}
-function damageSelectedToolForContraptionBreak(player, usedItem, random = Math.random) {
-  if (!usedItem || player.getGameMode() === GameMode.Creative) return "unchanged";
-  const container = requirePlayerContainer(player, " for tool durability");
-  const selectedSlot = player.selectedSlotIndex;
-  const selectedItem2 = container.getItem(selectedSlot);
-  if (!selectedItem2 || selectedItem2.typeId !== usedItem.typeId) {
-    throw new Error(`Player ${player.id}'s selected item changed before durability was applied.`);
-  }
-  const durability = selectedItem2.getComponent("minecraft:durability");
-  if (!durability || durability.unbreakable) return "unchanged";
-  const unbreakingLevel = selectedItem2.getComponent("minecraft:enchantable")?.getEnchantment("minecraft:unbreaking")?.level ?? 0;
-  if (random() * 100 >= durability.getDamageChance(unbreakingLevel)) return "unchanged";
-  if (durability.damage + 1 >= durability.maxDurability) {
-    container.setItem(selectedSlot, void 0);
-    player.playSound("random.break", { pitch: 0.9, volume: 1 });
-    return "broken";
-  }
-  durability.damage += 1;
-  container.setItem(selectedSlot, selectedItem2);
-  return "damaged";
-}
-function canPlayerBreakContraptionBlock(player, itemStack, blockTypeId) {
-  return canBreakContraptionBlock(player.getGameMode(), blockTypeId, itemStack?.hasTag("minecraft:is_sword") === true, itemStack?.getCanDestroy() ?? []);
-}
-function canPlayerPlaceContraptionBlock(player, itemStack, supportBlockTypeId) {
-  return canPlaceContraptionBlock(player.getGameMode(), supportBlockTypeId, itemStack.getCanPlaceOn());
-}
-function blockListContains(blocks, blockTypeId) {
-  const normalizedTarget = withMinecraftNamespace(blockTypeId);
-  return blocks.some((value) => withMinecraftNamespace(value) === normalizedTarget);
-}
-function withMinecraftNamespace(typeId) {
-  return typeId.includes(":") ? typeId : `minecraft:${typeId}`;
-}
-function requirePlayerContainer(player, purpose = "") {
-  const container = player.getComponent("minecraft:inventory")?.container;
-  if (!container) throw new Error(`Player ${player.id} has no inventory container${purpose}.`);
-  return container;
-}
-
 // src/render/outline/Molang.ts
 var BREAK_OVERLAY_CENTER_HEIGHT = 0.375;
 var RAY_REFRESH_TICKS = 2;
@@ -20444,9 +21090,9 @@ var ContraptionOutlineController = class {
     if (__privateGet(this, _startupCleanupScheduled)) return;
     __privateSet(this, _startupCleanupScheduled, true);
     __privateGet(this, _interactionTargets).start();
-    system8.run(() => {
+    system9.run(() => {
       for (const dimensionId of VANILLA_DIMENSION_IDS) {
-        const dimension = world8.getDimension(dimensionId);
+        const dimension = world9.getDimension(dimensionId);
         for (const typeId of [
           BLOCK_OUTLINE_ENTITY_TYPE_ID,
           BLOCK_CRACK_ENTITY_TYPE_ID
@@ -20472,10 +21118,33 @@ var ContraptionOutlineController = class {
     }
     __privateMethod(this, _ContraptionOutlineController_instances, finishFades_fn).call(this, currentTick);
   }
-  captureActionTarget(player) {
-    if (!__privateGet(this, _startupCleanupComplete)) return void 0;
+  invalidateRays(dimensionId, cells) {
+    for (const state of __privateGet(this, _states).values()) {
+      const cached = state.rayCache;
+      if (cached?.dimensionId !== dimensionId || !cached.result || !rayTouchesChanges(cached.result, cells)) continue;
+      state.rayCache = void 0;
+      state.lastRayTick = -Infinity;
+      state.interactionTargetDirty = true;
+    }
+  }
+  canPrepareChest(player, item) {
+    if (!__privateGet(this, _startupCleanupComplete) || item.typeId !== "minecraft:chest") return false;
     const result = __privateMethod(this, _ContraptionOutlineController_instances, raycastForEvent_fn).call(this, player);
+    return !!result?.contraption.supportsFragmentBlockPlacement && canPlayerPlaceContraptionBlock(player, item, result.hit.block.typeId) && !!__privateMethod(this, _ContraptionOutlineController_instances, getPlacementTarget_fn).call(this, result, item);
+  }
+  captureToolTarget(player) {
+    return __privateGet(this, _startupCleanupComplete) ? __privateMethod(this, _ContraptionOutlineController_instances, raycastForEvent_fn).call(this, player) : void 0;
+  }
+  captureActionTarget(player) {
+    const result = this.captureToolTarget(player);
     return result ? actionTargetFromResult(result) : void 0;
+  }
+  /** Bootstrap a standing tool's native click target only on an eligible hit.
+   * Once tracked, the normal outline tick owns movement and proxy cleanup. */
+  prepareStandingTool(player, accepts) {
+    if (__privateGet(this, _states).has(player.id)) return;
+    const result = this.captureToolTarget(player);
+    if (!result || !accepts(result.hit.block)) __privateGet(this, _states).delete(player.id);
   }
   isManagedInteractionTarget(dimension, block) {
     return __privateGet(this, _interactionTargets).isManagedBlock(dimension, block);
@@ -20490,7 +21159,7 @@ var ContraptionOutlineController = class {
     const targetKey = blockKey(result.hit.block.localLocation);
     const progress = __privateGet(this, _miningProgress).advance(
       `${result.contraption.id}|${targetKey}`,
-      system8.currentTick,
+      system9.currentTick,
       getTreeMiningTargetTicks(kind, result.hit.block.typeId, itemStack),
       player.inputInfo.lastInputModeUsed === InputMode.Touch ? { playerId: player.id, type: "touch" } : { type: "attack" }
     );
@@ -20516,7 +21185,7 @@ var ContraptionOutlineController = class {
     }
   }
   handlePlace(player, itemStack, expected) {
-    if (!__privateGet(this, _startupCleanupComplete) || !BlockTypes.get(itemStack.typeId)) return;
+    if (!__privateGet(this, _startupCleanupComplete) || itemStack.typeId !== "minecraft:chest") return;
     const result = __privateMethod(this, _ContraptionOutlineController_instances, validatedActionResult_fn).call(this, player, expected);
     if (!result) return;
     if (!canPlayerPlaceContraptionBlock(player, itemStack, result.hit.block.typeId)) return;
@@ -20569,7 +21238,7 @@ var ContraptionOutlineController = class {
   /** Remove outline entities left by a script reload, while retaining entities created this tick. */
   handleEntityLoad(entity) {
     if (entity.typeId !== BLOCK_OUTLINE_ENTITY_TYPE_ID && entity.typeId !== BLOCK_CRACK_ENTITY_TYPE_ID) return;
-    system8.run(() => {
+    system9.run(() => {
       if (entity.isValid && !__privateGet(this, _trackedEntityIds).has(entity.id)) entity.remove();
     });
   }
@@ -20614,7 +21283,7 @@ tickPlayer_fn = function(player, currentTick) {
   state.lastOrigin = origin;
   const dimension = __privateGet(this, _physicsWorld2).getExistingDimension(player.dimension);
   const contraptionMoving = state.rayCache?.result?.contraption.body.isActive === true || state.rayCache?.contraptionRevision !== contraptionRevisionOf(dimension);
-  const refresh = shouldRefreshOutlineRay(
+  const refresh = state.rayCache?.dimensionId !== player.dimension.id || shouldRefreshOutlineRay(
     state.mode,
     currentTick - state.lastRayTick,
     viewChanged,
@@ -20622,6 +21291,7 @@ tickPlayer_fn = function(player, currentTick) {
   );
   if (refresh) {
     state.rayCache = {
+      dimensionId: player.dimension.id,
       contraptionRevision: contraptionRevisionOf(dimension),
       result: __privateMethod(this, _ContraptionOutlineController_instances, raycastPlayerAssemblies_fn).call(this, player, origin, direction),
       tick: currentTick
@@ -20706,7 +21376,7 @@ acquireViewer_fn = function(player, contraption) {
       contentRevision: contraption.contentRevision,
       entity,
       outlineTopology: void 0,
-      readyTick: system8.currentTick + OUTLINE_ENTITY_READY_DELAY_TICKS,
+      readyTick: system9.currentTick + OUTLINE_ENTITY_READY_DELAY_TICKS,
       shapeCache: /* @__PURE__ */ new Map(),
       viewers: /* @__PURE__ */ new Map()
     };
@@ -20714,7 +21384,7 @@ acquireViewer_fn = function(player, contraption) {
     __privateGet(this, _trackedEntityIds).add(entity.id);
   }
   record.viewers.set(player.id, {
-    revealTick: created ? record.readyTick + INITIAL_OUTLINE_REVEAL_DELAY_TICKS : system8.currentTick + 1,
+    revealTick: created ? record.readyTick + INITIAL_OUTLINE_REVEAL_DELAY_TICKS : system9.currentTick + 1,
     revealed: false
   });
   try {
@@ -20740,7 +21410,7 @@ releaseViewer_fn = function(playerId, contraptionId, immediate) {
     }
   }
   if (!immediate) {
-    viewer.fadeEndTick = system8.currentTick + OUTLINE_FADE_TICKS;
+    viewer.fadeEndTick = system9.currentTick + OUTLINE_FADE_TICKS;
     return;
   }
   if (player && record.entity.isValid) {
@@ -20752,7 +21422,7 @@ releaseViewer_fn = function(playerId, contraptionId, immediate) {
 revealViewer_fn = function(player, state, contraptionId) {
   const record = __privateGet(this, _records).get(contraptionId);
   const viewer = record?.viewers.get(player.id);
-  if (!record?.entity.isValid || !viewer || viewer.revealed || state.shapeSignature === void 0 || system8.currentTick < viewer.revealTick) return;
+  if (!record?.entity.isValid || !viewer || viewer.revealed || state.shapeSignature === void 0 || system9.currentTick < viewer.revealTick) return;
   player.setPropertyOverrideForEntity(record.entity, OUTLINE_VISIBLE_PROPERTY, true);
   viewer.revealed = true;
 };
@@ -20811,7 +21481,7 @@ syncInteractionTargets_fn = function(player, result, refreshInteractionTarget) {
       player.id,
       player.dimension,
       result.origin,
-      result.hit.location,
+      result.hit.displayLocation ?? result.hit.location,
       result.direction,
       player.inputInfo.lastInputModeUsed === InputMode.Touch
     );
@@ -20838,17 +21508,17 @@ setSharedMiningStage_fn = function(contraption, block, stage) {
       entity,
       key,
       lastLocation: { ...location },
-      lastProgressTick: system8.currentTick,
+      lastProgressTick: system9.currentTick,
       localLocation: { ...block.localLocation },
-      readyTick: system8.currentTick + BREAK_OVERLAY_INITIAL_POSE_DELAY_TICKS,
+      readyTick: system9.currentTick + BREAK_OVERLAY_INITIAL_POSE_DELAY_TICKS,
       targetStage: stage
     };
     __privateGet(this, _breakOverlays).set(key, record);
     __privateGet(this, _trackedEntityIds).add(entity.id);
   }
-  record.lastProgressTick = system8.currentTick;
+  record.lastProgressTick = system9.currentTick;
   record.targetStage = stage;
-  __privateMethod(this, _ContraptionOutlineController_instances, syncBreakOverlay_fn).call(this, record, system8.currentTick);
+  __privateMethod(this, _ContraptionOutlineController_instances, syncBreakOverlay_fn).call(this, record, system9.currentTick);
 };
 tickBreakOverlays_fn = function(currentTick) {
   if (__privateGet(this, _breakOverlays).size === 0) return;
@@ -20901,7 +21571,7 @@ clearSharedMiningStage_fn = function(contraptionId, targetKey) {
 updateViewerShape_fn = function(player, state, result) {
   const record = __privateGet(this, _records).get(result.contraption.id);
   if (!record?.entity.isValid) return;
-  if (system8.currentTick < record.readyTick) return;
+  if (system9.currentTick < record.readyTick) return;
   if (record.contentRevision !== result.contraption.contentRevision) {
     record.contentRevision = result.contraption.contentRevision;
     record.outlineTopology = void 0;
@@ -20909,7 +21579,7 @@ updateViewerShape_fn = function(player, state, result) {
     state.shapeSignature = void 0;
   }
   if (state.mode === "block") {
-    const item = selectedItem(player);
+    const item = this.resolvePlacementItem?.(player) ?? selectedItem(player);
     const target = result.hit.block.localLocation;
     const normal = result.hit.localNormal;
     const signature = `b|${record.contentRevision}:${blockKey(target)}:${normal.x},${normal.y},${normal.z}:${item?.typeId ?? ""}`;
@@ -20962,7 +21632,7 @@ updateViewerShape_fn = function(player, state, result) {
   state.shapeSignature = cached.signature;
 };
 getPlacementTarget_fn = function(result, itemStack) {
-  if (!BlockTypes.get(itemStack.typeId)) return void 0;
+  if (itemStack.typeId !== "minecraft:chest") return void 0;
   const target = {
     x: result.hit.block.localLocation.x + result.hit.localNormal.x,
     y: result.hit.block.localLocation.y + result.hit.localNormal.y,
@@ -20981,7 +21651,7 @@ validatedActionResult_fn = function(player, expected) {
 raycastForEvent_fn = function(player) {
   if (!__privateMethod(this, _ContraptionOutlineController_instances, canPreview_fn).call(this, player)) return void 0;
   const state = __privateGet(this, _states).get(player.id) ?? {
-    lastRayTick: system8.currentTick - RAY_REFRESH_TICKS
+    lastRayTick: system9.currentTick - RAY_REFRESH_TICKS
   };
   __privateGet(this, _states).set(player.id, state);
   let direction;
@@ -20993,15 +21663,16 @@ raycastForEvent_fn = function(player) {
     return void 0;
   }
   const dimension = __privateGet(this, _physicsWorld2).getExistingDimension(player.dimension);
-  if (state.rayCache?.tick === system8.currentTick && state.rayCache.contraptionRevision === contraptionRevisionOf(dimension) && state.lastDirection !== void 0 && !hasViewDirectionChanged(state.lastDirection, direction) && state.lastOrigin !== void 0 && vectorComponentsEqual(state.lastOrigin, origin)) return state.rayCache.result;
+  if (state.rayCache?.tick === system9.currentTick && state.rayCache.dimensionId === player.dimension.id && state.rayCache.contraptionRevision === contraptionRevisionOf(dimension) && state.lastDirection !== void 0 && !hasViewDirectionChanged(state.lastDirection, direction) && state.lastOrigin !== void 0 && vectorComponentsEqual(state.lastOrigin, origin)) return state.rayCache.result;
   const result = __privateMethod(this, _ContraptionOutlineController_instances, raycastPlayerAssemblies_fn).call(this, player, origin, direction);
   state.rayCache = {
+    dimensionId: player.dimension.id,
     contraptionRevision: contraptionRevisionOf(dimension),
     result,
-    tick: system8.currentTick
+    tick: system9.currentTick
   };
   state.interactionTargetDirty = true;
-  state.lastRayTick = system8.currentTick;
+  state.lastRayTick = system9.currentTick;
   state.lastDirection = direction;
   state.lastOrigin = origin;
   return result;
@@ -21017,19 +21688,20 @@ raycastPlayerAssemblies_fn = function(player, origin, direction) {
   )) {
     if (!contraption.isValid) continue;
     const hit = contraption.raycast(origin, direction, INTERACTION_REACH, {
+      displayPose: true,
       skipContainingBlock: true
     });
     if (!hit || closest && hit.distance >= closest.hit.distance) continue;
     closest = { contraption, direction, hit, origin };
   }
-  if (!closest || worldBlockPrecedes(player, origin, direction, closest.hit.distance)) {
+  if (!closest || worldBlockPrecedes(player, closest)) {
     return void 0;
   }
   return closest;
 };
 canPreview_fn = function(player) {
   try {
-    return player.isValid && player.getGameMode() !== GameMode2.Spectator;
+    return player.isValid && player.getGameMode() !== GameMode3.Spectator;
   } catch {
     return false;
   }
@@ -21064,19 +21736,22 @@ function requirePlayerContainer2(player, purpose = "") {
   return container;
 }
 function consumeSelectedBlock(player, usedItem) {
-  if (player.getGameMode() === GameMode2.Creative) return void 0;
+  if (player.getGameMode() === GameMode3.Creative) return void 0;
   const container = requirePlayerContainer2(player);
   const selected = container.getItem(player.selectedSlotIndex);
   if (!selected || selected.typeId !== usedItem.typeId || selected.amount <= 0) {
     throw new Error(`Player ${player.id}'s selected block changed before placement commit.`);
   }
   const previous = selected.clone();
-  selected.amount -= 1;
-  container.setItem(player.selectedSlotIndex, selected.amount > 0 ? selected : void 0);
+  if (selected.amount === 1) container.setItem(player.selectedSlotIndex, void 0);
+  else {
+    selected.amount--;
+    container.setItem(player.selectedSlotIndex, selected);
+  }
   return previous;
 }
 function restoreSelectedBlock(player, previous) {
-  if (!previous || player.getGameMode() === GameMode2.Creative) return;
+  if (!previous || player.getGameMode() === GameMode3.Creative) return;
   requirePlayerContainer2(player).setItem(player.selectedSlotIndex, previous);
 }
 function selectedItem(player) {
@@ -21086,56 +21761,384 @@ function selectedItem(player) {
     return void 0;
   }
 }
-function worldBlockPrecedes(player, origin, direction, contraptionDistance) {
+function worldBlockPrecedes(player, result) {
+  const { origin, direction, hit: target } = result;
   try {
     const hit = player.getBlockFromViewDirection({
       includeLiquidBlocks: false,
       includePassableBlocks: false,
       maxDistance: INTERACTION_REACH
     });
-    if (!hit) return false;
-    const point = {
-      x: hit.block.location.x + hit.faceLocation.x,
-      y: hit.block.location.y + hit.faceLocation.y,
-      z: hit.block.location.z + hit.faceLocation.z
-    };
-    const blockDistance = dot(subtract(point, origin), direction);
-    return blockDistance >= 0 && blockDistance + WORLD_BLOCK_OCCLUSION_EPSILON < contraptionDistance;
+    if (hit) {
+      const point = {
+        x: hit.block.location.x + hit.faceLocation.x,
+        y: hit.block.location.y + hit.faceLocation.y,
+        z: hit.block.location.z + hit.faceLocation.z
+      };
+      const distance2 = dot(subtract(point, origin), direction);
+      if (distance2 >= 0 && distance2 + WORLD_BLOCK_OCCLUSION_EPSILON < target.distance) return true;
+    }
+    if (!target.displayLocation || squaredDistance(target.displayLocation, target.location) < 1e-10) return false;
+    const live = subtract(target.location, origin);
+    const length2 = Math.hypot(live.x, live.y, live.z);
+    if (length2 <= WORLD_BLOCK_OCCLUSION_EPSILON) return false;
+    return !!player.dimension.getBlockFromRay(origin, normalizeFinite(live), {
+      includeLiquidBlocks: false,
+      includePassableBlocks: false,
+      maxDistance: length2 - WORLD_BLOCK_OCCLUSION_EPSILON
+    });
   } catch {
-    return false;
+    return true;
+  }
+}
+function crossesCell(a, b, p) {
+  let lo = 0, hi = 1;
+  for (const axis of RAY_AXES) {
+    const d = b[axis] - a[axis], min = p[axis] - a[axis];
+    if (d === 0) {
+      if (min > 0 || min < -1) return false;
+    } else {
+      lo = Math.max(lo, (d > 0 ? min : min + 1) / d);
+      hi = Math.min(hi, (d > 0 ? min + 1 : min) / d);
+      if (hi < lo) return false;
+    }
+  }
+  return true;
+}
+var RAY_AXES = ["x", "y", "z"];
+function rayTouchesChanges({ origin, hit }, cells) {
+  for (const cell of cells) {
+    if (crossesCell(origin, hit.location, cell) || hit.displayLocation && crossesCell(origin, hit.displayLocation, cell)) return true;
+  }
+  return false;
+}
+
+// src/content/player/PlacementItemStorage.ts
+import {
+  EquipmentSlot,
+  system as system10,
+  world as world10
+} from "@minecraft/server";
+var PLACEMENT_CARRIER_BLOCK_TYPE_ID = "treephysics:interaction_placement_carrier";
+var PLACEMENT_CARRIER_ITEM_TYPE_ID = "treephysics:interaction_placement_item";
+var PLACEMENT_STORAGE_ENTITY_TYPE_ID = "treephysics:interaction_placement_storage";
+var STORAGE_PROPERTY = "treephysics:placement_storage";
+var OWNER_PROPERTY = "treephysics:placement_owner";
+var SLOT_PROPERTY = "treephysics:placement_slot";
+var DROP_PROPERTY = "treephysics:placement_drop";
+var _entitiesByPlayer, _activePlayers, _changingPlayers, _viewedContainers, _players2, _interrupt, _started2, _PlacementItemStorage_instances, removePlayerCarriers_fn, getStorage_fn, handleEntityLoad_fn, dropStorage_fn, removeDroppedCarrier_fn, observeContainer_fn;
+var PlacementItemStorage = class {
+  constructor(players, interrupt) {
+    __privateAdd(this, _PlacementItemStorage_instances);
+    __privateAdd(this, _entitiesByPlayer, /* @__PURE__ */ new Map());
+    __privateAdd(this, _activePlayers, /* @__PURE__ */ new Set());
+    __privateAdd(this, _changingPlayers, /* @__PURE__ */ new Set());
+    __privateAdd(this, _viewedContainers, /* @__PURE__ */ new Map());
+    __privateAdd(this, _players2);
+    __privateAdd(this, _interrupt);
+    __privateAdd(this, _started2, false);
+    __privateSet(this, _players2, players);
+    __privateSet(this, _interrupt, interrupt);
+  }
+  start() {
+    if (__privateGet(this, _started2)) return;
+    __privateSet(this, _started2, true);
+    system10.beforeEvents.startup.subscribe((event) => {
+      event.blockComponentRegistry.registerCustomComponent("treephysics:placement_carrier_cleanup", {
+        onTick: (event2) => event2.block.setType("minecraft:air")
+      });
+    });
+    world10.afterEvents.entityLoad.subscribe((event) => __privateMethod(this, _PlacementItemStorage_instances, handleEntityLoad_fn).call(this, event.entity));
+    world10.afterEvents.entitySpawn.subscribe((event) => {
+      const { entity } = event;
+      if (entity.typeId !== PLACEMENT_STORAGE_ENTITY_TYPE_ID) {
+        __privateMethod(this, _PlacementItemStorage_instances, removeDroppedCarrier_fn).call(this, entity);
+        return;
+      }
+      system10.run(() => {
+        if (!entity.isValid || entity.getDynamicProperty(OWNER_PROPERTY) !== void 0) return;
+        const stack = inventory(entity).getItem(0);
+        if (!stack || isPlacementCarrier(stack)) entity.remove();
+      });
+    });
+    world10.afterEvents.entityDie.subscribe((event) => {
+      const entity = event.deadEntity;
+      if (entity.typeId !== PLACEMENT_STORAGE_ENTITY_TYPE_ID) return;
+      const owner = entity.getDynamicProperty(OWNER_PROPERTY);
+      const player = __privateGet(this, _players2).get(owner);
+      __privateGet(this, _interrupt).call(this, owner);
+      __privateGet(this, _activePlayers).delete(owner);
+      __privateGet(this, _entitiesByPlayer).delete(owner);
+      if (player?.getDynamicProperty(STORAGE_PROPERTY) === entity.id) {
+        player.setDynamicProperty(STORAGE_PROPERTY);
+      }
+      if (entity.isValid) entity.remove();
+    });
+    world10.afterEvents.playerInventoryItemChange.subscribe((event) => {
+      const { player } = event;
+      if (__privateGet(this, _changingPlayers).has(player.id)) return;
+      const carrierChanged = isPlacementCarrier(event.itemStack) || isPlacementCarrier(event.beforeItemStack);
+      if (!carrierChanged && player.getDynamicProperty(STORAGE_PROPERTY) === void 0) return;
+      system10.run(() => {
+        if (!player.isValid) return;
+        const pending2 = player.getDynamicProperty(STORAGE_PROPERTY) !== void 0;
+        const storage = __privateMethod(this, _PlacementItemStorage_instances, getStorage_fn).call(this, player);
+        if (__privateGet(this, _activePlayers).has(player.id) && storage) {
+          const slot = storage.getDynamicProperty(SLOT_PROPERTY);
+          const selected = inventory(player).getItem(slot);
+          const original = inventory(storage).getItem(0);
+          if (selected && isPlacementCarrier(selected) && selected.amount === original?.amount && !(isPlacementCarrier(event.itemStack) && event.slot !== slot)) return;
+        }
+        if (pending2) this.recover(player);
+        else if (isPlacementCarrier(event.itemStack)) __privateMethod(this, _PlacementItemStorage_instances, removePlayerCarriers_fn).call(this, player);
+        const viewed = __privateGet(this, _viewedContainers).get(player.id);
+        if (viewed?.isValid) removeCarriers(viewed);
+      });
+    });
+    world10.beforeEvents.playerInteractWithBlock.subscribe((event) => {
+      __privateMethod(this, _PlacementItemStorage_instances, observeContainer_fn).call(this, event.player, event.block.getComponent("minecraft:inventory")?.container);
+    });
+    world10.beforeEvents.playerInteractWithEntity.subscribe((event) => {
+      if (event.target.typeId === PLACEMENT_STORAGE_ENTITY_TYPE_ID) {
+        event.cancel = true;
+        return;
+      }
+      __privateMethod(this, _PlacementItemStorage_instances, observeContainer_fn).call(this, event.player, event.target.getComponent("minecraft:inventory")?.container);
+    });
+    system10.run(() => {
+      for (const dimensionId of VANILLA_DIMENSION_IDS) {
+        const dimension = world10.getDimension(dimensionId);
+        for (const entity of dimension.getEntities({ type: PLACEMENT_STORAGE_ENTITY_TYPE_ID })) __privateMethod(this, _PlacementItemStorage_instances, handleEntityLoad_fn).call(this, entity);
+        for (const entity of dimension.getEntities({ type: "minecraft:item" })) __privateMethod(this, _PlacementItemStorage_instances, removeDroppedCarrier_fn).call(this, entity);
+      }
+      for (const player of __privateGet(this, _players2).players()) this.recover(player);
+    });
+  }
+  swap(player, slot, carrier) {
+    if (player.getDynamicProperty(STORAGE_PROPERTY) !== void 0) return void 0;
+    let entity = __privateGet(this, _entitiesByPlayer).get(player.id);
+    if (!entity?.isValid) {
+      entity = player.dimension.spawnEntity(PLACEMENT_STORAGE_ENTITY_TYPE_ID, player.location);
+      entity.setDynamicProperty(OWNER_PROPERTY, player.id);
+      __privateGet(this, _entitiesByPlayer).set(player.id, entity);
+    } else {
+      entity.teleport(player.location, { dimension: player.dimension });
+    }
+    const storage = inventory(entity);
+    entity.setDynamicProperty(SLOT_PROPERTY, slot);
+    entity.setDynamicProperty(DROP_PROPERTY);
+    player.setDynamicProperty(STORAGE_PROPERTY, entity.id);
+    storage.setItem(0, carrier);
+    __privateGet(this, _activePlayers).add(player.id);
+    __privateGet(this, _changingPlayers).add(player.id);
+    try {
+      storage.swapItems(0, slot, inventory(player));
+    } catch (error) {
+      this.recover(player);
+      throw error;
+    } finally {
+      __privateGet(this, _changingPlayers).delete(player.id);
+    }
+    return storage.getItem(0);
+  }
+  restore(player) {
+    __privateGet(this, _activePlayers).delete(player.id);
+    if (!player.isValid) return false;
+    const address = player.getDynamicProperty(STORAGE_PROPERTY);
+    if (address === void 0) return true;
+    const entity = __privateMethod(this, _PlacementItemStorage_instances, getStorage_fn).call(this, player);
+    if (!entity) return false;
+    const storage = inventory(entity);
+    const original = storage.getItem(0);
+    if (original && !isPlacementCarrier(original)) {
+      if (entity.getDynamicProperty(DROP_PROPERTY) === true) {
+        __privateMethod(this, _PlacementItemStorage_instances, dropStorage_fn).call(this, player, entity);
+        return false;
+      }
+      const container = inventory(player);
+      let slot = entity.getDynamicProperty(SLOT_PROPERTY);
+      const current = container.getItem(slot);
+      if (current && !isPlacementCarrier(current)) {
+        __privateGet(this, _interrupt).call(this, player.id);
+        slot = -1;
+        for (let index = 0; index < container.size; index++) {
+          const item = container.getItem(index);
+          if (!item || isPlacementCarrier(item)) {
+            slot = index;
+            break;
+          }
+        }
+      }
+      if (slot < 0) return false;
+      __privateGet(this, _changingPlayers).add(player.id);
+      try {
+        storage.swapItems(0, slot, container);
+      } finally {
+        __privateGet(this, _changingPlayers).delete(player.id);
+      }
+    }
+    storage.setItem(0, void 0);
+    player.setDynamicProperty(STORAGE_PROPERTY);
+    return true;
+  }
+  recoverIfPending(player) {
+    if (__privateGet(this, _activePlayers).has(player.id) || player.getDynamicProperty(STORAGE_PROPERTY) !== void 0) {
+      this.recover(player);
+    }
+  }
+  recover(player) {
+    if (!player.isValid) return;
+    __privateGet(this, _interrupt).call(this, player.id);
+    this.restore(player);
+    __privateMethod(this, _PlacementItemStorage_instances, removePlayerCarriers_fn).call(this, player);
+  }
+  handleDeath(player) {
+    __privateGet(this, _interrupt).call(this, player.id);
+    __privateGet(this, _activePlayers).delete(player.id);
+    const entity = __privateMethod(this, _PlacementItemStorage_instances, getStorage_fn).call(this, player);
+    if (!entity) return;
+    const original = inventory(entity).getItem(0);
+    if (original && !isPlacementCarrier(original) && !world10.gameRules.keepInventory && !original.keepOnDeath) {
+      entity.teleport(player.location, { dimension: player.dimension });
+      entity.setDynamicProperty(DROP_PROPERTY, true);
+      __privateMethod(this, _PlacementItemStorage_instances, dropStorage_fn).call(this, player, entity);
+    } else {
+      this.restore(player);
+    }
+  }
+  releasePlayer(player) {
+    if (player.isValid) this.recover(player);
+    __privateGet(this, _activePlayers).delete(player.id);
+    __privateGet(this, _viewedContainers).delete(player.id);
+    const entity = __privateGet(this, _entitiesByPlayer).get(player.id);
+    __privateGet(this, _entitiesByPlayer).delete(player.id);
+    if (!entity?.isValid) return;
+    const item = inventory(entity).getItem(0);
+    if (!item || isPlacementCarrier(item)) entity.remove();
+  }
+};
+_entitiesByPlayer = new WeakMap();
+_activePlayers = new WeakMap();
+_changingPlayers = new WeakMap();
+_viewedContainers = new WeakMap();
+_players2 = new WeakMap();
+_interrupt = new WeakMap();
+_started2 = new WeakMap();
+_PlacementItemStorage_instances = new WeakSet();
+removePlayerCarriers_fn = function(player) {
+  __privateGet(this, _changingPlayers).add(player.id);
+  try {
+    removeCarriers(inventory(player));
+    const equipment = player.getComponent("minecraft:equippable");
+    if (equipment && isPlacementCarrier(equipment.getEquipment(EquipmentSlot.Offhand))) {
+      equipment.setEquipment(EquipmentSlot.Offhand, void 0);
+    }
+  } finally {
+    __privateGet(this, _changingPlayers).delete(player.id);
+  }
+};
+getStorage_fn = function(player) {
+  const id = player.getDynamicProperty(STORAGE_PROPERTY);
+  if (typeof id !== "string") return void 0;
+  const cached = __privateGet(this, _entitiesByPlayer).get(player.id);
+  const entity = cached?.id === id && cached.isValid ? cached : world10.getEntity(id);
+  if (!entity?.isValid) return void 0;
+  if (entity.typeId !== PLACEMENT_STORAGE_ENTITY_TYPE_ID || entity.getDynamicProperty(OWNER_PROPERTY) !== player.id) {
+    throw new Error(`Placement storage ${id} does not belong to player ${player.id}.`);
+  }
+  __privateGet(this, _entitiesByPlayer).set(player.id, entity);
+  return entity;
+};
+handleEntityLoad_fn = function(entity) {
+  if (entity.typeId !== PLACEMENT_STORAGE_ENTITY_TYPE_ID) {
+    __privateMethod(this, _PlacementItemStorage_instances, removeDroppedCarrier_fn).call(this, entity);
+    return;
+  }
+  const owner = entity.getDynamicProperty(OWNER_PROPERTY);
+  if (owner === void 0) {
+    const stack = inventory(entity).getItem(0);
+    if (!stack || isPlacementCarrier(stack)) entity.remove();
+    return;
+  }
+  const player = __privateGet(this, _players2).get(owner);
+  const original = inventory(entity).getItem(0);
+  if (!original || isPlacementCarrier(original)) {
+    if (player?.getDynamicProperty(STORAGE_PROPERTY) === entity.id) player.setDynamicProperty(STORAGE_PROPERTY);
+    entity.remove();
+    return;
+  }
+  if (!player) return;
+  const address = player.getDynamicProperty(STORAGE_PROPERTY);
+  if (address !== void 0 && address !== entity.id) {
+    throw new Error(`Player ${owner} has conflicting placement storage ${address} and ${entity.id}.`);
+  }
+  player.setDynamicProperty(STORAGE_PROPERTY, entity.id);
+  __privateGet(this, _entitiesByPlayer).set(owner, entity);
+  this.recover(player);
+};
+dropStorage_fn = function(player, entity) {
+  if (!entity.kill()) throw new Error(`Could not settle placement storage ${entity.id}.`);
+  player.setDynamicProperty(STORAGE_PROPERTY);
+  __privateGet(this, _entitiesByPlayer).delete(player.id);
+  system10.run(() => {
+    if (entity.isValid) entity.remove();
+  });
+};
+removeDroppedCarrier_fn = function(entity) {
+  if (entity.typeId === "minecraft:item" && isPlacementCarrier(entity.getComponent("minecraft:item")?.itemStack)) entity.remove();
+};
+observeContainer_fn = function(player, container) {
+  if (!container) return;
+  if (!__privateGet(this, _activePlayers).has(player.id) && player.getDynamicProperty(STORAGE_PROPERTY) === void 0) return;
+  __privateGet(this, _viewedContainers).set(player.id, container);
+  system10.run(() => {
+    if (container.isValid) removeCarriers(container);
+  });
+};
+function isPlacementCarrier(item) {
+  return item?.typeId === PLACEMENT_CARRIER_ITEM_TYPE_ID || item?.typeId === PLACEMENT_CARRIER_BLOCK_TYPE_ID;
+}
+function inventory(entity) {
+  const container = entity.getComponent("minecraft:inventory")?.container;
+  if (!container) throw new Error(`Placement inventory ${entity.id} is unavailable.`);
+  return container;
+}
+function removeCarriers(container) {
+  for (let slot = 0; slot < container.size; slot++) {
+    if (isPlacementCarrier(container.getItem(slot))) container.setItem(slot, void 0);
   }
 }
 
 // src/service/ActivePlayerRegistry.ts
 import {
   InputButton,
-  system as system9,
-  world as world9
+  system as system11,
+  world as world11
 } from "@minecraft/server";
-var _players2, _sneakingPlayers, _started2, _ActivePlayerRegistry_instances, syncPlayer_fn;
+var _players3, _sneakingPlayers, _started3, _ActivePlayerRegistry_instances, syncPlayer_fn;
 var ActivePlayerRegistry = class {
   constructor() {
     __privateAdd(this, _ActivePlayerRegistry_instances);
-    __privateAdd(this, _players2, /* @__PURE__ */ new Map());
+    __privateAdd(this, _players3, /* @__PURE__ */ new Map());
     __privateAdd(this, _sneakingPlayers, /* @__PURE__ */ new Map());
-    __privateAdd(this, _started2, false);
+    __privateAdd(this, _started3, false);
   }
   start() {
-    if (__privateGet(this, _started2)) return;
-    __privateSet(this, _started2, true);
-    world9.afterEvents.playerSpawn.subscribe((event) => __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, event.player));
-    world9.afterEvents.playerDimensionChange.subscribe((event) => __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, event.player));
-    world9.afterEvents.playerButtonInput.subscribe(
+    if (__privateGet(this, _started3)) return;
+    __privateSet(this, _started3, true);
+    world11.afterEvents.playerSpawn.subscribe((event) => __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, event.player));
+    world11.afterEvents.playerDimensionChange.subscribe((event) => __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, event.player));
+    world11.afterEvents.playerButtonInput.subscribe(
       (event) => __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, event.player),
       { buttons: [InputButton.Sneak] }
     );
-    world9.beforeEvents.playerLeave.subscribe((event) => this.remove(event.player.id));
-    system9.run(() => {
-      for (const player of world9.getPlayers()) __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, player);
+    world11.beforeEvents.playerLeave.subscribe((event) => this.remove(event.player.id));
+    system11.run(() => {
+      for (const player of world11.getPlayers()) __privateMethod(this, _ActivePlayerRegistry_instances, syncPlayer_fn).call(this, player);
     });
   }
   get(playerId) {
-    const player = __privateGet(this, _players2).get(playerId);
+    const player = __privateGet(this, _players3).get(playerId);
     if (!player) return void 0;
     if (player.isValid) return player;
     this.remove(playerId);
@@ -21145,7 +22148,7 @@ var ActivePlayerRegistry = class {
     return __privateGet(this, _sneakingPlayers).has(playerId);
   }
   *players() {
-    for (const [playerId, player] of __privateGet(this, _players2)) {
+    for (const [playerId, player] of __privateGet(this, _players3)) {
       if (!player.isValid) {
         this.remove(playerId);
         continue;
@@ -21163,20 +22166,20 @@ var ActivePlayerRegistry = class {
     }
   }
   remove(playerId) {
-    __privateGet(this, _players2).delete(playerId);
+    __privateGet(this, _players3).delete(playerId);
     __privateGet(this, _sneakingPlayers).delete(playerId);
   }
 };
-_players2 = new WeakMap();
+_players3 = new WeakMap();
 _sneakingPlayers = new WeakMap();
-_started2 = new WeakMap();
+_started3 = new WeakMap();
 _ActivePlayerRegistry_instances = new WeakSet();
 syncPlayer_fn = function(player) {
   if (!player.isValid) {
     this.remove(player.id);
     return;
   }
-  __privateGet(this, _players2).set(player.id, player);
+  __privateGet(this, _players3).set(player.id, player);
   if (isActivelySneaking(player)) __privateGet(this, _sneakingPlayers).set(player.id, player);
   else __privateGet(this, _sneakingPlayers).delete(player.id);
 };
@@ -21303,8 +22306,12 @@ function isNegligibleVector2(value) {
 
 // src/content/player/Interaction.ts
 var PLACE_ACTION_DEDUP_WINDOW_TICKS = 1;
+var PLACE_SIGNAL_PAIR_WINDOW_TICKS = 5;
 var DRAG_ITEM_TYPE_ID = "minecraft:slime_ball";
-var _dimensionSubsteps, _drags, _lastDragToggleTickByPlayer, _lastPlaceActionByPlayer, _lastPunchTickByPlayer, _lastTouchBlockInteractionTickByPlayer, _pendingPlaceByPlayer, _pendingTouchBreakByPlayer, _raycastByPlayer, _standingChestGestureTickByPlayer, _players3, _physicsWorld3, _outlines, _interactionHandler, _started3, _PlayerInteractionController_instances, handleItemUse_fn, handleSwing_fn, queueTouchBreakAction_fn, performBreakAction_fn, shouldSuppressTouchBreak_fn, queuePlaceAction_fn, performPlaceAction_fn, claimPlaceAction_fn, clearEditActionState_fn, isContraptionVisualEntity_fn, tickDrag_fn, sampleDragTarget_fn, tryPlayerStandingInteraction_fn, findStandingInteractionTarget_fn, claimStandingChestGesture_fn, ownsStandingChestGesture_fn, syncStandingInteractionTargets_fn, releasePlayerInteractionSession_fn, applyAttackImpulse_fn, raycastPlayerAssemblies_fn2, isWorldBlockBefore_fn, canInteract_fn, getSelectedItem_fn, stopDrag_fn, ensureDimensionSubstep_fn;
+function placeActionsMatch(first, second) {
+  return first !== void 0 && second !== void 0 && Math.abs(first.originTick - second.originTick) <= PLACE_SIGNAL_PAIR_WINDOW_TICKS && first.slot === second.slot && first.itemTypeId === second.itemTypeId && first.target.contraptionId === second.target.contraptionId && first.target.blockKey === second.target.blockKey && first.target.face === second.target.face;
+}
+var _dimensionSubsteps, _drags, _lastDragToggleTickByPlayer, _lastPlaceActionByPlayer, _lastPunchTickByPlayer, _lastTouchBlockInteractionTickByPlayer, _pendingPlaceByPlayer, _unpairedBuildByPlayer, _pendingTouchBreakByPlayer, _pendingTreeUse, _raycastByPlayer, _standingChestGestureTickByPlayer, _players4, _swaps, _placementItems, _physicsWorld3, _outlines, _interactionHandler, _started4, _PlayerInteractionController_instances, prepareChest_fn, finishPreparedBuild_fn, queueTreeItemUse_fn, handleItemUse_fn, handleSwing_fn, queueTouchBreakAction_fn, performBreakAction_fn, shouldSuppressTouchBreak_fn, queuePlaceAction_fn, recordPlaceSignal_fn, tryPairedPlace_fn, clearPlaceSignals_fn, performPlaceAction_fn, claimPlaceAction_fn, clearEditActionState_fn, isContraptionVisualEntity_fn, tickDrag_fn, sampleDragTarget_fn, tryPlayerStandingInteraction_fn, findStandingInteractionTarget_fn, claimStandingChestGesture_fn, ownsStandingChestGesture_fn, syncStandingInteractionTargets_fn, releasePlayerInteractionSession_fn, applyAttackImpulse_fn, raycastPlayerAssemblies_fn2, canInteract_fn, getSelectedItem_fn, stopDrag_fn, ensureDimensionSubstep_fn;
 var PlayerInteractionController = class {
   constructor(physicsWorld2) {
     __privateAdd(this, _PlayerInteractionController_instances);
@@ -21315,27 +22322,56 @@ var PlayerInteractionController = class {
     __privateAdd(this, _lastPunchTickByPlayer, /* @__PURE__ */ new Map());
     __privateAdd(this, _lastTouchBlockInteractionTickByPlayer, /* @__PURE__ */ new Map());
     __privateAdd(this, _pendingPlaceByPlayer, /* @__PURE__ */ new Map());
+    __privateAdd(this, _unpairedBuildByPlayer, /* @__PURE__ */ new Map());
     __privateAdd(this, _pendingTouchBreakByPlayer, /* @__PURE__ */ new Map());
+    __privateAdd(this, _pendingTreeUse, /* @__PURE__ */ new Map());
     __privateAdd(this, _raycastByPlayer, /* @__PURE__ */ new Map());
     __privateAdd(this, _standingChestGestureTickByPlayer, /* @__PURE__ */ new Map());
-    __privateAdd(this, _players3, new ActivePlayerRegistry());
+    __privateAdd(this, _players4, new ActivePlayerRegistry());
+    __privateAdd(this, _swaps, /* @__PURE__ */ new Map());
+    __privateAdd(this, _placementItems, new PlacementItemStorage(__privateGet(this, _players4), (id) => {
+      __privateGet(this, _swaps).delete(id);
+      __privateMethod(this, _PlayerInteractionController_instances, clearPlaceSignals_fn).call(this, id);
+    }));
     __privateAdd(this, _physicsWorld3);
     __privateAdd(this, _outlines);
     __privateAdd(this, _interactionHandler);
-    __privateAdd(this, _started3, false);
+    __privateAdd(this, _started4, false);
     __privateSet(this, _physicsWorld3, physicsWorld2);
-    __privateSet(this, _outlines, new ContraptionOutlineController(physicsWorld2, __privateGet(this, _players3)));
+    __privateSet(this, _outlines, new ContraptionOutlineController(physicsWorld2, __privateGet(this, _players4)));
+    __privateGet(this, _outlines).resolvePlacementItem = (player) => __privateGet(this, _swaps).get(player.id)?.original;
   }
-  tick(currentTick) {
+  invalidateRays(dimensionId, cells) {
+    __privateGet(this, _outlines).invalidateRays(dimensionId, cells);
+    for (const cached of __privateGet(this, _raycastByPlayer).values()) {
+      if (cached.dimensionId === dimensionId && cached.result && rayTouchesChanges(cached.result, cells)) {
+        cached.occlusionTick = -Infinity;
+      }
+    }
+  }
+  tick(currentTick, hasLiveContraptions = false) {
     __privateMethod(this, _PlayerInteractionController_instances, syncStandingInteractionTargets_fn).call(this);
     __privateGet(this, _interactionHandler)?.tick?.(currentTick);
+    if (hasLiveContraptions && currentTick % 2 === 0) {
+      for (const player of __privateGet(this, _players4).players()) {
+        if (player.isSneaking) continue;
+        const action = treeItemAction(__privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player)?.typeId);
+        if (action) __privateGet(this, _outlines).prepareStandingTool(player, (block) => acceptsTreeItem(action, block));
+      }
+    }
     __privateGet(this, _outlines).tick(currentTick);
+    for (const [id, swap] of __privateGet(this, _swaps)) {
+      if (!swap.player.isValid) __privateGet(this, _swaps).delete(id);
+      else if (!__privateGet(this, _players4).hasSneakingPlayer(id)) __privateGet(this, _placementItems).recover(swap.player);
+    }
+    for (const player of __privateGet(this, _players4).sneakingPlayers()) __privateMethod(this, _PlayerInteractionController_instances, prepareChest_fn).call(this, player);
   }
   handleVisualEntityLoad(entity) {
     __privateGet(this, _outlines).handleEntityLoad(entity);
   }
   isDraggingContraption(playerId, contraption) {
-    return __privateGet(this, _drags).get(playerId)?.contraption === contraption;
+    const drag = __privateGet(this, _drags).get(playerId);
+    return drag?.contraption === contraption && contraption.getBlockAtLocalLocation(drag.grabbedBlock.localLocation) === drag.grabbedBlock;
   }
   setContraptionBreakHandler(handler) {
     __privateGet(this, _outlines).setBreakHandler(handler);
@@ -21351,26 +22387,53 @@ var PlayerInteractionController = class {
   }
   setContraptionInteractHandler(handler) {
     __privateSet(this, _interactionHandler, handler);
+    handler.setNativeInteractionGuard?.((player, contraption, block) => {
+      if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.isSneaking) return false;
+      const itemStack = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+      if (itemStack?.typeId === DRAG_ITEM_TYPE_ID) {
+        __privateMethod(this, _PlayerInteractionController_instances, handleItemUse_fn).call(this, { source: player, itemStack, cancel: false });
+        return false;
+      }
+      const target = __privateMethod(this, _PlayerInteractionController_instances, findStandingInteractionTarget_fn).call(this, player);
+      if (target?.contraption !== contraption || target.hit.block !== block) return false;
+      __privateMethod(this, _PlayerInteractionController_instances, claimStandingChestGesture_fn).call(this, player);
+      return true;
+    });
     __privateGet(this, _outlines).setInteractionTargetSuppressor(
       (contraption, block) => handler.canInteract(contraption, block)
     );
   }
   handleContraptionReplacement(source, replacements) {
+    for (const [id, drag] of __privateGet(this, _drags)) {
+      if (drag.contraption !== source) continue;
+      const cell = drag.grabbedBlock.localLocation;
+      const child = source.getBlockAtLocalLocation(cell) === drag.grabbedBlock ? replacements.find((candidate) => candidate.getBlockAtLocalLocation(cell)) : void 0;
+      const block = child?.getBlockAtLocalLocation(cell);
+      if (!child || !block || block.typeId !== drag.grabbedBlock.typeId) {
+        __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, id);
+        continue;
+      }
+      drag.contraption = child;
+      drag.grabbedBlock = block;
+      drag.lastSampleTick = -1;
+      child.body.wakeUp();
+    }
     __privateGet(this, _interactionHandler)?.handleContraptionReplacement?.(source, replacements);
   }
   start() {
-    if (__privateGet(this, _started3)) return;
-    __privateSet(this, _started3, true);
-    __privateGet(this, _players3).start();
+    if (__privateGet(this, _started4)) return;
+    __privateSet(this, _started4, true);
+    __privateGet(this, _players4).start();
+    __privateGet(this, _placementItems).start();
     __privateGet(this, _outlines).start();
-    world10.beforeEvents.itemUse.subscribe((event) => __privateMethod(this, _PlayerInteractionController_instances, handleItemUse_fn).call(this, event));
-    world10.afterEvents.itemStartUse.subscribe((event) => {
+    world12.beforeEvents.itemUse.subscribe((event) => __privateMethod(this, _PlayerInteractionController_instances, handleItemUse_fn).call(this, event));
+    world12.afterEvents.itemStartUse.subscribe((event) => {
       const { itemStack, source } = event;
       if (source.inputInfo.lastInputModeUsed !== InputMode2.Touch) return;
-      const pending = __privateGet(this, _pendingTouchBreakByPlayer).get(source.id);
-      if (pending && pending.slot === source.selectedSlotIndex && pending.itemTypeId === itemStack.typeId) __privateGet(this, _pendingTouchBreakByPlayer).delete(source.id);
+      const pending2 = __privateGet(this, _pendingTouchBreakByPlayer).get(source.id);
+      if (pending2 && pending2.slot === source.selectedSlotIndex && pending2.itemTypeId === itemStack.typeId) __privateGet(this, _pendingTouchBreakByPlayer).delete(source.id);
     });
-    world10.beforeEvents.playerBreakBlock.subscribe((event) => {
+    world12.beforeEvents.playerBreakBlock.subscribe((event) => {
       if (__privateGet(this, _outlines).isManagedInteractionTarget(event.dimension, event.block)) {
         event.cancel = true;
         return;
@@ -21379,8 +22442,16 @@ var PlayerInteractionController = class {
         event.cancel = true;
       }
     });
-    world10.beforeEvents.playerInteractWithBlock.subscribe((event) => {
+    world12.beforeEvents.playerInteractWithBlock.subscribe((event) => {
       const { itemStack, player } = event;
+      if (isPlacementCarrier(itemStack) || __privateGet(this, _swaps).has(player.id)) {
+        event.cancel = true;
+        return;
+      }
+      if (__privateMethod(this, _PlayerInteractionController_instances, queueTreeItemUse_fn).call(this, player, itemStack?.typeId)) {
+        event.cancel = true;
+        return;
+      }
       const heldItemIsBlock = itemStack !== void 0 && BlockTypes2.get(itemStack.typeId) !== void 0;
       if (heldItemIsBlock && player.inputInfo.lastInputModeUsed === InputMode2.KeyboardAndMouse && !player.isSneaking && __privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) && (__privateMethod(this, _PlayerInteractionController_instances, ownsStandingChestGesture_fn).call(this, player) || __privateMethod(this, _PlayerInteractionController_instances, findStandingInteractionTarget_fn).call(this, player) !== void 0)) {
         event.cancel = true;
@@ -21391,33 +22462,36 @@ var PlayerInteractionController = class {
       if (!target) return;
       if (heldItemIsBlock) event.cancel = true;
       if (player.inputInfo.lastInputModeUsed === InputMode2.Touch) {
-        __privateGet(this, _lastTouchBlockInteractionTickByPlayer).set(player.id, system10.currentTick);
+        __privateGet(this, _lastTouchBlockInteractionTickByPlayer).set(player.id, system12.currentTick);
         __privateGet(this, _pendingTouchBreakByPlayer).delete(player.id);
       }
       if (!heldItemIsBlock || !itemStack) return;
       __privateMethod(this, _PlayerInteractionController_instances, queuePlaceAction_fn).call(this, player, itemStack, target);
     });
-    world10.beforeEvents.entityHurt.subscribe((event) => {
+    world12.beforeEvents.entityHurt.subscribe((event) => {
       if (__privateMethod(this, _PlayerInteractionController_instances, isContraptionVisualEntity_fn).call(this, event.hurtEntity)) event.cancel = true;
     });
-    world10.afterEvents.playerSwingStart.subscribe((event) => __privateMethod(this, _PlayerInteractionController_instances, handleSwing_fn).call(this, event));
-    world10.afterEvents.playerHotbarSelectedSlotChange.subscribe((event) => {
+    world12.afterEvents.playerSwingStart.subscribe((event) => __privateMethod(this, _PlayerInteractionController_instances, handleSwing_fn).call(this, event));
+    world12.afterEvents.playerHotbarSelectedSlotChange.subscribe((event) => {
+      __privateGet(this, _placementItems).recoverIfPending(event.player);
       __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, event.player.id);
       __privateMethod(this, _PlayerInteractionController_instances, clearEditActionState_fn).call(this, event.player.id);
     });
-    world10.afterEvents.playerDimensionChange.subscribe((event) => {
+    world12.afterEvents.playerDimensionChange.subscribe((event) => {
+      __privateGet(this, _placementItems).recover(event.player);
       __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, event.player.id);
       __privateGet(this, _raycastByPlayer).delete(event.player.id);
       __privateMethod(this, _PlayerInteractionController_instances, releasePlayerInteractionSession_fn).call(this, event.player.id);
       __privateMethod(this, _PlayerInteractionController_instances, clearEditActionState_fn).call(this, event.player.id);
       __privateGet(this, _outlines).clearPlayer(event.player.id, true);
     });
-    world10.afterEvents.playerButtonInput.subscribe((event) => {
+    world12.afterEvents.playerButtonInput.subscribe((event) => {
       if (event.button !== InputButton2.Sneak || !event.player.isSneaking) return;
       __privateGet(this, _interactionHandler)?.syncTarget?.(event.player, void 0, void 0);
       __privateGet(this, _outlines).markInteractionTargetDirty(event.player.id);
     }, { buttons: [InputButton2.Sneak] });
-    world10.afterEvents.playerSpawn.subscribe((event) => {
+    world12.afterEvents.playerSpawn.subscribe((event) => {
+      __privateGet(this, _placementItems).recover(event.player);
       __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, event.player.id);
       __privateGet(this, _raycastByPlayer).delete(event.player.id);
       __privateGet(this, _lastDragToggleTickByPlayer).delete(event.player.id);
@@ -21426,8 +22500,9 @@ var PlayerInteractionController = class {
       __privateMethod(this, _PlayerInteractionController_instances, clearEditActionState_fn).call(this, event.player.id);
       __privateGet(this, _outlines).clearPlayer(event.player.id, true);
     });
-    world10.afterEvents.entityDie.subscribe((event) => {
+    world12.afterEvents.entityDie.subscribe((event) => {
       if (event.deadEntity.typeId !== "minecraft:player") return;
+      __privateGet(this, _placementItems).handleDeath(event.deadEntity);
       __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, event.deadEntity.id);
       __privateGet(this, _raycastByPlayer).delete(event.deadEntity.id);
       __privateGet(this, _lastDragToggleTickByPlayer).delete(event.deadEntity.id);
@@ -21436,14 +22511,17 @@ var PlayerInteractionController = class {
       __privateMethod(this, _PlayerInteractionController_instances, clearEditActionState_fn).call(this, event.deadEntity.id);
       __privateGet(this, _outlines).clearPlayer(event.deadEntity.id, true);
     });
-    world10.beforeEvents.playerLeave.subscribe((event) => {
+    world12.beforeEvents.playerLeave.subscribe((event) => {
       const playerId = event.player.id;
+      __privateGet(this, _swaps).delete(playerId);
+      const leaving = event.player;
+      system12.run(() => __privateGet(this, _placementItems).releasePlayer(leaving));
       __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, playerId);
       __privateGet(this, _raycastByPlayer).delete(playerId);
       __privateGet(this, _lastDragToggleTickByPlayer).delete(playerId);
       __privateGet(this, _lastPunchTickByPlayer).delete(playerId);
       __privateMethod(this, _PlayerInteractionController_instances, clearEditActionState_fn).call(this, playerId);
-      system10.run(() => {
+      system12.run(() => {
         __privateMethod(this, _PlayerInteractionController_instances, releasePlayerInteractionSession_fn).call(this, playerId);
         __privateGet(this, _outlines).clearPlayer(playerId, true);
       });
@@ -21457,30 +22535,105 @@ _lastPlaceActionByPlayer = new WeakMap();
 _lastPunchTickByPlayer = new WeakMap();
 _lastTouchBlockInteractionTickByPlayer = new WeakMap();
 _pendingPlaceByPlayer = new WeakMap();
+_unpairedBuildByPlayer = new WeakMap();
 _pendingTouchBreakByPlayer = new WeakMap();
+_pendingTreeUse = new WeakMap();
 _raycastByPlayer = new WeakMap();
 _standingChestGestureTickByPlayer = new WeakMap();
-_players3 = new WeakMap();
+_players4 = new WeakMap();
+_swaps = new WeakMap();
+_placementItems = new WeakMap();
 _physicsWorld3 = new WeakMap();
 _outlines = new WeakMap();
 _interactionHandler = new WeakMap();
-_started3 = new WeakMap();
+_started4 = new WeakMap();
 _PlayerInteractionController_instances = new WeakSet();
+prepareChest_fn = function(player) {
+  const swap = __privateGet(this, _swaps).get(player.id);
+  const selected = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+  const item = swap?.original ?? selected;
+  if (!item || player.inputInfo.lastInputModeUsed === InputMode2.Touch || swap && (!isPlacementCarrier(selected) || player.selectedSlotIndex !== swap.slot) || !__privateGet(this, _outlines).canPrepareChest(player, item)) {
+    if (swap) __privateGet(this, _placementItems).recover(player);
+    return;
+  }
+  if (swap || placeActionsMatch(
+    __privateGet(this, _pendingPlaceByPlayer).get(player.id),
+    __privateGet(this, _unpairedBuildByPlayer).get(player.id)
+  )) return;
+  const proxy = new ItemStack3(PLACEMENT_CARRIER_ITEM_TYPE_ID, item.amount);
+  proxy.nameTag = item.nameTag;
+  if (player.getGameMode() === GameMode4.Adventure) proxy.setCanPlaceOn(["treephysics:interaction_target"]);
+  const slot = player.selectedSlotIndex;
+  const original = __privateGet(this, _placementItems).swap(player, slot, proxy);
+  if (!original) return;
+  __privateMethod(this, _PlayerInteractionController_instances, clearPlaceSignals_fn).call(this, player.id);
+  const prepared = { player, slot, original, ready: false };
+  __privateGet(this, _swaps).set(player.id, prepared);
+  system12.runTimeout(() => {
+    if (__privateGet(this, _swaps).get(player.id) !== prepared) return;
+    prepared.ready = true;
+    __privateMethod(this, _PlayerInteractionController_instances, finishPreparedBuild_fn).call(this, player);
+  }, 1);
+};
+finishPreparedBuild_fn = function(player) {
+  const swap = __privateGet(this, _swaps).get(player.id);
+  if (!swap?.ready || !swap.build || !player.isValid) return;
+  const { build, slot } = swap;
+  if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || !player.isSneaking || player.inputInfo.lastInputModeUsed === InputMode2.Touch || player.selectedSlotIndex !== slot || !isPlacementCarrier(__privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player))) {
+    __privateGet(this, _placementItems).recover(player);
+    return;
+  }
+  const restored = __privateGet(this, _placementItems).restore(player);
+  if (!__privateGet(this, _swaps).delete(player.id) || !restored) return;
+  const selected = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+  if (selected?.typeId === "minecraft:chest") __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, selected, build.target, build.tick);
+};
+// Depending on the device, using a tool can produce just a native block
+// interaction, just an item use, or both before the next writable tick.
+queueTreeItemUse_fn = function(player, item) {
+  const action = treeItemAction(item);
+  if (!action || player.isSneaking || !__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player)) return false;
+  const raycast = () => action === "grow" || action === "strip" ? __privateGet(this, _outlines).captureToolTarget(player) : __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH, true);
+  const target = raycast();
+  if (!target || !acceptsTreeItem(action, target.hit.block)) return false;
+  const id = player.id;
+  if (player.inputInfo.lastInputModeUsed === InputMode2.Touch) {
+    __privateGet(this, _lastTouchBlockInteractionTickByPlayer).set(id, system12.currentTick);
+  }
+  __privateGet(this, _pendingTouchBreakByPlayer).delete(id);
+  if (__privateGet(this, _pendingTreeUse).has(id)) return true;
+  __privateGet(this, _pendingTreeUse).set(id, target.hit.block);
+  const slot = player.selectedSlotIndex;
+  system12.run(() => {
+    if (__privateGet(this, _pendingTreeUse).get(id) !== target.hit.block) return;
+    __privateGet(this, _pendingTreeUse).delete(id);
+    if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.isSneaking || slot !== player.selectedSlotIndex || __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player)?.typeId !== item) return;
+    const current = raycast();
+    if (current?.contraption === target.contraption && current.hit.block === target.hit.block) {
+      this.useTreeItem?.(player, current.contraption, current.hit.block);
+    }
+  });
+  return true;
+};
 handleItemUse_fn = function(event) {
   const player = event.source;
   const heldItemIsSlimeBall = event.itemStack.typeId === DRAG_ITEM_TYPE_ID;
+  if (__privateMethod(this, _PlayerInteractionController_instances, queueTreeItemUse_fn).call(this, player, event.itemStack.typeId)) {
+    event.cancel = true;
+    return;
+  }
   if (!heldItemIsSlimeBall && !player.isSneaking && __privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) && __privateMethod(this, _PlayerInteractionController_instances, tryPlayerStandingInteraction_fn).call(this, player)) {
     __privateMethod(this, _PlayerInteractionController_instances, claimStandingChestGesture_fn).call(this, player);
     return;
   }
-  if (__privateGet(this, _lastDragToggleTickByPlayer).get(player.id) === system10.currentTick) {
+  if (__privateGet(this, _lastDragToggleTickByPlayer).get(player.id) === system12.currentTick) {
     event.cancel = true;
     return;
   }
   const current = __privateGet(this, _drags).get(player.id);
   if (resolveDragItemUseAction(current !== void 0, false) === "release") {
     event.cancel = true;
-    __privateGet(this, _lastDragToggleTickByPlayer).set(player.id, system10.currentTick);
+    __privateGet(this, _lastDragToggleTickByPlayer).set(player.id, system12.currentTick);
     __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, player.id);
     return;
   }
@@ -21491,7 +22644,7 @@ handleItemUse_fn = function(event) {
     const dragTarget = __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH);
     if (resolveDragItemUseAction(false, dragTarget !== void 0) !== "acquire" || !dragTarget) return;
     event.cancel = true;
-    __privateGet(this, _lastDragToggleTickByPlayer).set(player.id, system10.currentTick);
+    __privateGet(this, _lastDragToggleTickByPlayer).set(player.id, system12.currentTick);
     const drag = {
       contraption: dragTarget.contraption,
       dimensionId: player.dimension.id,
@@ -21499,6 +22652,7 @@ handleItemUse_fn = function(event) {
       itemTypeId: event.itemStack.typeId,
       lastSampleTick: -1,
       localGrabPoint: { ...dragTarget.hit.localLocation },
+      grabbedBlock: dragTarget.hit.block,
       player,
       slot: player.selectedSlotIndex
     };
@@ -21510,7 +22664,7 @@ handleItemUse_fn = function(event) {
   const target = __privateGet(this, _outlines).captureActionTarget(player);
   if (!target) return;
   if (inputMode === InputMode2.Touch) {
-    if (__privateGet(this, _pendingPlaceByPlayer).has(player.id) || __privateMethod(this, _PlayerInteractionController_instances, shouldSuppressTouchBreak_fn).call(this, player.id, system10.currentTick, system10.currentTick)) {
+    if (__privateGet(this, _pendingPlaceByPlayer).has(player.id) || __privateMethod(this, _PlayerInteractionController_instances, shouldSuppressTouchBreak_fn).call(this, player.id, system12.currentTick, system12.currentTick)) {
       event.cancel = true;
       return;
     }
@@ -21521,7 +22675,37 @@ handleItemUse_fn = function(event) {
 handleSwing_fn = function(event) {
   const { player, swingSource } = event;
   if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player)) return;
-  const itemStack = event.heldItemStack ?? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+  const touch = player.inputInfo.lastInputModeUsed === InputMode2.Touch;
+  const mining = swingSource === EntitySwingSource.Attack || swingSource === EntitySwingSource.Mine;
+  if (!touch && !mining && swingSource !== EntitySwingSource.Build) return;
+  const swap = __privateGet(this, _swaps).get(player.id);
+  if (!touch && swingSource === EntitySwingSource.Build) {
+    const previous = !swap && isPlacementCarrier(event.heldItemStack) ? __privateGet(this, _pendingPlaceByPlayer).get(player.id) ?? __privateGet(this, _unpairedBuildByPlayer).get(player.id) : void 0;
+    const slot = player.selectedSlotIndex;
+    if (swap && swap.slot !== slot || previous && previous.slot !== slot) return;
+    const itemTypeId = swap?.original.typeId ?? previous?.itemTypeId ?? (event.heldItemStack ?? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player))?.typeId;
+    if (itemTypeId !== "minecraft:chest") return;
+    const target2 = __privateGet(this, _outlines).captureActionTarget(player);
+    if (!target2) return;
+    if (swap) {
+      swap.build = { target: target2, tick: system12.currentTick };
+      __privateMethod(this, _PlayerInteractionController_instances, finishPreparedBuild_fn).call(this, player);
+    } else {
+      __privateMethod(this, _PlayerInteractionController_instances, recordPlaceSignal_fn).call(this, { itemTypeId, originTick: system12.currentTick, player, slot, target: target2 }, true);
+      __privateMethod(this, _PlayerInteractionController_instances, tryPairedPlace_fn).call(this, player);
+    }
+    return;
+  }
+  if (mining) {
+    __privateGet(this, _unpairedBuildByPlayer).delete(player.id);
+    if (!touch) __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
+  }
+  if (!swap && isPlacementCarrier(event.heldItemStack)) return;
+  if (swap) {
+    const restored = __privateGet(this, _placementItems).restore(player);
+    if (!__privateGet(this, _swaps).delete(player.id) || !restored) return;
+  }
+  const itemStack = swap ? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player) : event.heldItemStack ?? __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
   if (!player.isSneaking && (!itemStack || itemStack.typeId === DRAG_ITEM_TYPE_ID)) {
     if (!itemStack && (swingSource === EntitySwingSource.Attack || swingSource === EntitySwingSource.Mine)) {
       __privateMethod(this, _PlayerInteractionController_instances, applyAttackImpulse_fn).call(this, player);
@@ -21529,11 +22713,11 @@ handleSwing_fn = function(event) {
     return;
   }
   __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, player.id);
-  const pending = __privateGet(this, _pendingPlaceByPlayer).get(player.id);
+  const pending2 = __privateGet(this, _pendingPlaceByPlayer).get(player.id);
   const pendingTouchBreak = __privateGet(this, _pendingTouchBreakByPlayer).get(player.id);
   const editAction = resolveContraptionEditAction(
     swingSource,
-    pending !== void 0,
+    pending2 !== void 0,
     player.inputInfo.lastInputModeUsed,
     pendingTouchBreak !== void 0,
     itemStack !== void 0 && BlockTypes2.get(itemStack.typeId) !== void 0
@@ -21548,7 +22732,7 @@ handleSwing_fn = function(event) {
       __privateMethod(this, _PlayerInteractionController_instances, queueTouchBreakAction_fn).call(this, player, itemStack, target3);
       return;
     }
-    if (pending) __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
+    if (pending2) __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
     if (pendingTouchBreak) __privateGet(this, _pendingTouchBreakByPlayer).delete(player.id);
     if (pendingTouchBreak && (pendingTouchBreak.slot !== player.selectedSlotIndex || pendingTouchBreak.itemTypeId !== itemStack?.typeId)) return;
     const target2 = pendingTouchBreak?.target ?? __privateGet(this, _outlines).captureActionTarget(player);
@@ -21560,34 +22744,34 @@ handleSwing_fn = function(event) {
     return;
   }
   if (editAction !== "place") return;
-  if (pending) __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
+  if (pending2) __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
   if (pendingTouchBreak) __privateGet(this, _pendingTouchBreakByPlayer).delete(player.id);
   if (!itemStack || !BlockTypes2.get(itemStack.typeId)) return;
-  if (pending && (pending.slot !== player.selectedSlotIndex || pending.itemTypeId !== itemStack.typeId)) return;
-  const target = pending?.target ?? __privateGet(this, _outlines).captureActionTarget(player);
+  if (pending2 && (pending2.slot !== player.selectedSlotIndex || pending2.itemTypeId !== itemStack.typeId)) return;
+  const target = pending2?.target ?? __privateGet(this, _outlines).captureActionTarget(player);
   if (!target) {
     __privateGet(this, _outlines).handlePlace(player, itemStack);
     return;
   }
-  __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, itemStack, target, pending?.originTick ?? system10.currentTick);
+  __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, itemStack, target, pending2?.originTick ?? system12.currentTick);
 };
 /** Touch itemUse marks a hold gesture; its deferred action can be superseded by the swing. */
 queueTouchBreakAction_fn = function(player, itemStack, target) {
-  const originTick = system10.currentTick;
+  const originTick = system12.currentTick;
   if (__privateMethod(this, _PlayerInteractionController_instances, shouldSuppressTouchBreak_fn).call(this, player.id, originTick, originTick)) return;
-  const pending = {
+  const pending2 = {
     itemTypeId: itemStack?.typeId,
     slot: player.selectedSlotIndex,
     target
   };
-  __privateGet(this, _pendingTouchBreakByPlayer).set(player.id, pending);
-  system10.run(() => {
-    if (__privateGet(this, _pendingTouchBreakByPlayer).get(player.id) !== pending) return;
+  __privateGet(this, _pendingTouchBreakByPlayer).set(player.id, pending2);
+  system12.run(() => {
+    if (__privateGet(this, _pendingTouchBreakByPlayer).get(player.id) !== pending2) return;
     __privateGet(this, _pendingTouchBreakByPlayer).delete(player.id);
-    if (__privateMethod(this, _PlayerInteractionController_instances, shouldSuppressTouchBreak_fn).call(this, player.id, originTick, system10.currentTick)) return;
+    if (__privateMethod(this, _PlayerInteractionController_instances, shouldSuppressTouchBreak_fn).call(this, player.id, originTick, system12.currentTick)) return;
     const selected = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
-    if (player.selectedSlotIndex !== pending.slot || selected?.typeId !== pending.itemTypeId) return;
-    __privateMethod(this, _PlayerInteractionController_instances, performBreakAction_fn).call(this, player, selected, pending.target);
+    if (player.selectedSlotIndex !== pending2.slot || selected?.typeId !== pending2.itemTypeId) return;
+    __privateMethod(this, _PlayerInteractionController_instances, performBreakAction_fn).call(this, player, selected, pending2.target);
   });
 };
 performBreakAction_fn = function(player, itemStack, target) {
@@ -21602,22 +22786,58 @@ shouldSuppressTouchBreak_fn = function(playerId, breakOriginTick, observationTic
 };
 /** Touch placement resolves on the next tick; other input modes wait for Build. */
 queuePlaceAction_fn = function(player, itemStack, target) {
-  const pending = {
+  const pending2 = {
     itemTypeId: itemStack.typeId,
-    originTick: system10.currentTick,
+    originTick: system12.currentTick,
     player,
     slot: player.selectedSlotIndex,
     target
   };
-  __privateGet(this, _pendingPlaceByPlayer).set(player.id, pending);
-  if (player.inputInfo.lastInputModeUsed !== InputMode2.Touch) return;
-  system10.run(() => {
-    if (__privateGet(this, _pendingPlaceByPlayer).get(player.id) !== pending) return;
+  if (player.inputInfo.lastInputModeUsed !== InputMode2.Touch) {
+    if (itemStack.typeId === "minecraft:chest") __privateMethod(this, _PlayerInteractionController_instances, recordPlaceSignal_fn).call(this, pending2, false);
+    return;
+  }
+  __privateGet(this, _pendingPlaceByPlayer).set(player.id, pending2);
+  system12.run(() => {
+    if (__privateGet(this, _pendingPlaceByPlayer).get(player.id) !== pending2) return;
     __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
     const selected = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
-    if (player.selectedSlotIndex !== pending.slot || selected?.typeId !== pending.itemTypeId) return;
-    __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, selected, pending.target, pending.originTick);
+    if (player.selectedSlotIndex !== pending2.slot || selected?.typeId !== pending2.itemTypeId) return;
+    __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, selected, pending2.target, pending2.originTick);
   });
+};
+recordPlaceSignal_fn = function(action, isBuild) {
+  const { player } = action;
+  const id = player.id;
+  const signals = isBuild ? __privateGet(this, _unpairedBuildByPlayer) : __privateGet(this, _pendingPlaceByPlayer);
+  const other = isBuild ? __privateGet(this, _pendingPlaceByPlayer) : __privateGet(this, _unpairedBuildByPlayer);
+  const previous = signals.get(id);
+  if (placeActionsMatch(previous, other.get(id)) && placeActionsMatch(previous, action)) return;
+  signals.set(id, action);
+  if (!isBuild) {
+    system12.run(() => {
+      if (signals.get(id) === action) __privateMethod(this, _PlayerInteractionController_instances, tryPairedPlace_fn).call(this, player);
+    });
+  }
+  system12.runTimeout(() => {
+    if (signals.get(id) === action && !placeActionsMatch(action, other.get(id))) signals.delete(id);
+  }, PLACE_SIGNAL_PAIR_WINDOW_TICKS + 1);
+};
+tryPairedPlace_fn = function(player) {
+  const id = player.id;
+  const pending2 = __privateGet(this, _pendingPlaceByPlayer).get(id);
+  if (!pending2 || !placeActionsMatch(pending2, __privateGet(this, _unpairedBuildByPlayer).get(id))) return;
+  __privateMethod(this, _PlayerInteractionController_instances, clearPlaceSignals_fn).call(this, id);
+  if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.inputInfo.lastInputModeUsed === InputMode2.Touch || player.selectedSlotIndex !== pending2.slot) return;
+  const selected = __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player);
+  if (selected?.typeId !== pending2.itemTypeId) return;
+  __privateMethod(this, _PlayerInteractionController_instances, stopDrag_fn).call(this, id);
+  __privateGet(this, _pendingTouchBreakByPlayer).delete(id);
+  __privateMethod(this, _PlayerInteractionController_instances, performPlaceAction_fn).call(this, player, selected, pending2.target, pending2.originTick);
+};
+clearPlaceSignals_fn = function(playerId) {
+  __privateGet(this, _pendingPlaceByPlayer).delete(playerId);
+  __privateGet(this, _unpairedBuildByPlayer).delete(playerId);
 };
 performPlaceAction_fn = function(player, itemStack, target, originTick) {
   if (!__privateMethod(this, _PlayerInteractionController_instances, claimPlaceAction_fn).call(this, player.id, target, originTick)) return;
@@ -21631,7 +22851,8 @@ claimPlaceAction_fn = function(playerId, target, tick) {
   return true;
 };
 clearEditActionState_fn = function(playerId) {
-  __privateGet(this, _pendingPlaceByPlayer).delete(playerId);
+  __privateMethod(this, _PlayerInteractionController_instances, clearPlaceSignals_fn).call(this, playerId);
+  __privateGet(this, _pendingTreeUse).delete(playerId);
   __privateGet(this, _pendingTouchBreakByPlayer).delete(playerId);
   __privateGet(this, _lastPlaceActionByPlayer).delete(playerId);
   __privateGet(this, _lastTouchBlockInteractionTickByPlayer).delete(playerId);
@@ -21642,8 +22863,8 @@ isContraptionVisualEntity_fn = function(entity) {
   return __privateGet(this, _physicsWorld3).getExistingDimension(entity.dimension)?.getContraptionByVisualEntityId(entity.id) !== void 0;
 };
 tickDrag_fn = function(drag) {
-  if (drag.lastSampleTick !== system10.currentTick) {
-    drag.lastSampleTick = system10.currentTick;
+  if (drag.lastSampleTick !== system12.currentTick) {
+    drag.lastSampleTick = system12.currentTick;
     drag.targetPoint = __privateMethod(this, _PlayerInteractionController_instances, sampleDragTarget_fn).call(this, drag);
   }
   const targetPoint = drag.targetPoint;
@@ -21700,7 +22921,7 @@ tickDrag_fn = function(drag) {
 };
 sampleDragTarget_fn = function(drag) {
   const { player } = drag;
-  if (!drag.contraption.isValid || !__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.isSneaking || player.dimension.id !== drag.dimensionId || player.selectedSlotIndex !== drag.slot || __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player)?.typeId !== drag.itemTypeId) return void 0;
+  if (!drag.contraption.isValid || drag.contraption.getBlockAtLocalLocation(drag.grabbedBlock.localLocation) !== drag.grabbedBlock || !__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player) || player.isSneaking || player.dimension.id !== drag.dimensionId || player.selectedSlotIndex !== drag.slot || __privateMethod(this, _PlayerInteractionController_instances, getSelectedItem_fn).call(this, player)?.typeId !== drag.itemTypeId) return void 0;
   try {
     const origin = player.getHeadLocation();
     const direction = normalizeFinite(player.getViewDirection());
@@ -21734,12 +22955,12 @@ findStandingInteractionTarget_fn = function(player) {
 };
 claimStandingChestGesture_fn = function(player) {
   if (player.inputInfo.lastInputModeUsed !== InputMode2.KeyboardAndMouse || player.isSneaking) return;
-  __privateGet(this, _standingChestGestureTickByPlayer).set(player.id, system10.currentTick);
-  __privateGet(this, _pendingPlaceByPlayer).delete(player.id);
+  __privateGet(this, _standingChestGestureTickByPlayer).set(player.id, system12.currentTick);
+  __privateMethod(this, _PlayerInteractionController_instances, clearPlaceSignals_fn).call(this, player.id);
 };
 ownsStandingChestGesture_fn = function(player) {
   const tick = __privateGet(this, _standingChestGestureTickByPlayer).get(player.id);
-  if (tick === system10.currentTick) return true;
+  if (tick === system12.currentTick) return true;
   if (tick !== void 0) __privateGet(this, _standingChestGestureTickByPlayer).delete(player.id);
   return false;
 };
@@ -21748,7 +22969,7 @@ syncStandingInteractionTargets_fn = function() {
   const handler = __privateGet(this, _interactionHandler);
   if (!handler?.syncTarget) return;
   if (handler.hasSyncTargets && !handler.hasSyncTargets()) return;
-  for (const player of __privateGet(this, _players3).players()) {
+  for (const player of __privateGet(this, _players4).players()) {
     if (handler.hasSyncTargets && !handler.hasSyncTargets(player.dimension.id)) {
       handler.syncTarget(player, void 0, void 0);
       continue;
@@ -21761,7 +22982,7 @@ syncStandingInteractionTargets_fn = function() {
       handler.syncTarget(player, void 0, void 0);
       continue;
     }
-    const target = __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH, true);
+    const target = __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH, true, true);
     if (!target || !handler.canInteract(target.contraption, target.hit.block)) {
       handler.syncTarget(player, void 0, void 0);
       continue;
@@ -21775,7 +22996,7 @@ releasePlayerInteractionSession_fn = function(playerId) {
 applyAttackImpulse_fn = function(player) {
   if (!__privateMethod(this, _PlayerInteractionController_instances, canInteract_fn).call(this, player)) return;
   const previousTick = __privateGet(this, _lastPunchTickByPlayer).get(player.id);
-  if (!isPunchCooldownReady(previousTick, system10.currentTick)) {
+  if (!isPunchCooldownReady(previousTick, system12.currentTick)) {
     return;
   }
   const target = __privateMethod(this, _PlayerInteractionController_instances, raycastPlayerAssemblies_fn2).call(this, player, INTERACTION_REACH);
@@ -21787,14 +23008,14 @@ applyAttackImpulse_fn = function(player) {
     getContraptionUprightness(target.contraption)
   );
   if (!Number.isFinite(magnitude) || magnitude <= 0) return;
-  __privateGet(this, _lastPunchTickByPlayer).set(player.id, system10.currentTick);
+  __privateGet(this, _lastPunchTickByPlayer).set(player.id, system12.currentTick);
   target.contraption.body.applyImpulseAt(target.hit.location, {
     x: direction.x * magnitude,
     y: direction.y * magnitude,
     z: direction.z * magnitude
   });
 };
-raycastPlayerAssemblies_fn2 = function(player, maximumDistance, ignorePassableBlocks = false) {
+raycastPlayerAssemblies_fn2 = function(player, maximumDistance, ignorePassableBlocks = false, preview = false) {
   const dimension = __privateGet(this, _physicsWorld3).getExistingDimension(player.dimension);
   if (!dimension || !dimension.hasAssemblies()) return void 0;
   let origin;
@@ -21807,7 +23028,13 @@ raycastPlayerAssemblies_fn2 = function(player, maximumDistance, ignorePassableBl
   }
   const contraptionRevision = dimension.contraptionRaycastRevision;
   const cached = __privateGet(this, _raycastByPlayer).get(player.id);
-  if (cached?.dimensionId === player.dimension.id && cached.contraptionRevision === contraptionRevision && cached.maximumDistance === maximumDistance && cached.ignorePassableBlocks === ignorePassableBlocks && vectorsEqual(cached.origin, origin) && vectorsEqual(cached.direction, direction)) return cached.result;
+  if (cached?.dimensionId === player.dimension.id && cached.contraptionRevision === contraptionRevision && cached.maximumDistance === maximumDistance && cached.ignorePassableBlocks === ignorePassableBlocks && vectorsEqual(cached.origin, origin) && vectorsEqual(cached.direction, direction)) {
+    if (cached.result && (!preview || system12.currentTick - cached.occlusionTick >= 4)) {
+      cached.occlusionTick = system12.currentTick;
+      cached.occluded = worldBlockPrecedes(player, cached.result);
+    }
+    return cached.occluded ? void 0 : cached.result;
+  }
   let closest;
   for (const contraption of dimension.getContraptionRaycastCandidates(
     origin,
@@ -21815,11 +23042,11 @@ raycastPlayerAssemblies_fn2 = function(player, maximumDistance, ignorePassableBl
     maximumDistance
   )) {
     if (!contraption.isValid) continue;
-    const hit = contraption.raycast(origin, direction, maximumDistance, { ignorePassableBlocks });
+    const hit = contraption.raycast(origin, direction, maximumDistance, { ignorePassableBlocks, displayPose: true });
     if (!hit || closest && hit.distance >= closest.hit.distance) continue;
     closest = { contraption, direction, hit, origin };
   }
-  if (!closest || __privateMethod(this, _PlayerInteractionController_instances, isWorldBlockBefore_fn).call(this, player, origin, direction, closest.hit.distance)) closest = void 0;
+  const occluded = !!closest && worldBlockPrecedes(player, closest);
   __privateGet(this, _raycastByPlayer).set(player.id, {
     contraptionRevision,
     dimensionId: player.dimension.id,
@@ -21827,32 +23054,15 @@ raycastPlayerAssemblies_fn2 = function(player, maximumDistance, ignorePassableBl
     ignorePassableBlocks,
     maximumDistance,
     origin,
-    result: closest
+    result: closest,
+    occluded,
+    occlusionTick: system12.currentTick
   });
-  return closest;
-};
-isWorldBlockBefore_fn = function(player, origin, direction, distanceToContraption) {
-  try {
-    const hit = player.getBlockFromViewDirection({
-      includeLiquidBlocks: false,
-      includePassableBlocks: false,
-      maxDistance: DRAG_VALIDATION_REACH
-    });
-    if (!hit) return false;
-    const point = {
-      x: hit.block.location.x + hit.faceLocation.x,
-      y: hit.block.location.y + hit.faceLocation.y,
-      z: hit.block.location.z + hit.faceLocation.z
-    };
-    const blockDistance = dot(subtract(point, origin), direction);
-    return blockDistance >= 0 && blockDistance + WORLD_BLOCK_OCCLUSION_EPSILON < distanceToContraption;
-  } catch {
-    return false;
-  }
+  return occluded ? void 0 : closest;
 };
 canInteract_fn = function(player) {
   try {
-    return player.isValid && player.getGameMode() !== GameMode3.Spectator;
+    return player.isValid && player.getGameMode() !== GameMode4.Spectator;
   } catch {
     return false;
   }
@@ -21914,8 +23124,8 @@ function shouldPrioritizeFoodUse(player, itemStack, includeVanillaFoodTag = fals
 
 // src/content/contraption/interaction/ContainerInteraction.ts
 import {
-  system as system11,
-  world as world11
+  system as system13,
+  world as world13
 } from "@minecraft/server";
 var CHEST_ENTITY_TYPE_ID = "treephysics:chest";
 var CHEST_BLOCK_TYPE_ID = "minecraft:chest";
@@ -21929,7 +23139,13 @@ var STORAGE_COLLISION_HEIGHT = 0.875;
 var POSITION_EPSILON_SQUARED = EPSILON_1E6;
 var STORAGE_DETACH_TIMEOUT_TICKS = 20;
 var CHEST_CLOSE_SOUND_DELAY_TICKS = 1;
-var _activeRecords, _recordByStorageId, _recordCountByDimension, _storageIdByContraptionBlock, _storageIdByEntityId, _previewStorageByPlayer, _viewerStorageByPlayer, _nativeDeathEntityIds, _settlingEntityIds, _nativeDeathHandler, _bindingRegistrationComplete, _started4, _ContraptionContainerInteractionController_instances, claimBinding_fn, recordAt_fn, recordForEntity_fn, requiredRecord_fn, activate_fn, deactivate_fn, queueAttach_fn, completeQueuedAttach_fn, attach_fn, releasePreview_fn, releaseViewer_fn2, openContainer_fn, closeContainer_fn, setOpen_fn, invalidateRuntimeReferences_fn, removeRecordIndexes_fn, setRecordContraption_fn, adjustRecordCount_fn, removeUnusedStorageCarrier_fn;
+var ChestSettlementPendingError = class extends Error {
+  constructor(message, completed) {
+    super(message);
+    this.completed = completed;
+  }
+};
+var _activeRecords, _recordByStorageId, _recordCountByDimension, _storageIdByContraptionBlock, _storageIdByEntityId, _previewStorageByPlayer, _viewerStorageByPlayer, _nativeDeathEntityIds, _settlingEntityIds, _nativeDeathHandler, _nativeGuard, _viewerPlayers, _partialSettlements, _bindingRegistrationComplete, _canDropOrphan, _started5, _ContraptionContainerInteractionController_instances, checkOrphan_fn, finishRemovedStorage_fn, killStorage_fn, claimBinding_fn, recordAt_fn, recordForEntity_fn, requiredRecord_fn, activate_fn, deactivate_fn, queueAttach_fn, completeQueuedAttach_fn, attach_fn, releasePreview_fn, releaseViewer_fn2, openContainer_fn, closeContainer_fn, setOpen_fn, invalidateRuntimeReferences_fn, removeRecordIndexes_fn, setRecordContraption_fn, adjustRecordCount_fn, removeUnusedStorageCarrier_fn;
 var ContraptionContainerInteractionController = class {
   constructor() {
     __privateAdd(this, _ContraptionContainerInteractionController_instances);
@@ -21943,8 +23159,15 @@ var ContraptionContainerInteractionController = class {
     __privateAdd(this, _nativeDeathEntityIds, /* @__PURE__ */ new Set());
     __privateAdd(this, _settlingEntityIds, /* @__PURE__ */ new Set());
     __privateAdd(this, _nativeDeathHandler);
+    __privateAdd(this, _nativeGuard);
+    __privateAdd(this, _viewerPlayers, /* @__PURE__ */ new Map());
+    __privateAdd(this, _partialSettlements, /* @__PURE__ */ new Map());
     __privateAdd(this, _bindingRegistrationComplete, false);
-    __privateAdd(this, _started4, false);
+    __privateAdd(this, _canDropOrphan);
+    __privateAdd(this, _started5, false);
+  }
+  setNativeInteractionGuard(guard) {
+    __privateSet(this, _nativeGuard, guard);
   }
   setNativeDeathHandler(handler) {
     if (__privateGet(this, _nativeDeathHandler)) {
@@ -21953,43 +23176,44 @@ var ContraptionContainerInteractionController = class {
     __privateSet(this, _nativeDeathHandler, handler);
   }
   start() {
-    if (__privateGet(this, _started4)) return;
-    __privateSet(this, _started4, true);
-    world11.beforeEvents.playerInteractWithEntity.subscribe((event) => {
+    if (__privateGet(this, _started5)) return;
+    __privateSet(this, _started5, true);
+    world13.beforeEvents.playerInteractWithEntity.subscribe((event) => {
+      var _a;
       if (event.target.typeId !== CHEST_ENTITY_TYPE_ID) return;
       const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, recordForEntity_fn).call(this, event.target);
-      if (record?.contraption?.isValid && record.active) return;
-      event.cancel = true;
-      if (!record) {
-        system11.run(() => {
-          throw new Error(`Unbound chest storage entity ${event.target.id} was interacted with.`);
-        });
-      }
+      const contraption = record?.contraption;
+      const block = record && contraption?.isValid && record.active ? contraption.getBlockAtLocalLocation(record.localLocation) : void 0;
+      if (!block || !contraption || record?.entity?.id !== event.target.id || !((_a = __privateGet(this, _nativeGuard)) == null ? void 0 : _a.call(this, event.player, contraption, block))) event.cancel = true;
     });
-    world11.afterEvents.entityContainerOpened.subscribe((event) => {
+    world13.afterEvents.entityContainerOpened.subscribe((event) => {
       if (event.entity.typeId !== CHEST_ENTITY_TYPE_ID) return;
       const player = event.openSource.entity;
       if (player?.typeId !== "minecraft:player") return;
       __privateMethod(this, _ContraptionContainerInteractionController_instances, openContainer_fn).call(this, player, event.entity);
     });
-    world11.afterEvents.entityContainerClosed.subscribe((event) => {
+    world13.afterEvents.entityContainerClosed.subscribe((event) => {
       if (event.entity.typeId !== CHEST_ENTITY_TYPE_ID) return;
       const player = event.closeSource.entity;
-      if (player?.typeId !== "minecraft:player") return;
+      if (player?.typeId !== "minecraft:player") {
+        const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, recordForEntity_fn).call(this, event.entity);
+        if (record?.viewers.size === 1) __privateMethod(this, _ContraptionContainerInteractionController_instances, releaseViewer_fn2).call(this, [...record.viewers][0], record.storageId);
+        return;
+      }
       __privateMethod(this, _ContraptionContainerInteractionController_instances, closeContainer_fn).call(this, player.id, event.entity);
     });
-    world11.afterEvents.entityDie.subscribe((event) => {
+    world13.afterEvents.entityDie.subscribe((event) => {
       if (event.deadEntity.typeId !== CHEST_ENTITY_TYPE_ID) return;
       if (!__privateGet(this, _settlingEntityIds).has(event.deadEntity.id) && __privateGet(this, _storageIdByEntityId).has(event.deadEntity.id)) __privateGet(this, _nativeDeathEntityIds).add(event.deadEntity.id);
       if (event.deadEntity.isValid) event.deadEntity.remove();
     });
-    world11.afterEvents.entityRemove.subscribe((event) => {
+    world13.afterEvents.entityRemove.subscribe((event) => {
       if (event.typeId !== CHEST_ENTITY_TYPE_ID) return;
       this.handleEntityRemove(event.removedEntityId);
     });
-    system11.run(() => {
+    system13.run(() => {
       for (const dimensionId of VANILLA_DIMENSION_IDS) {
-        const dimension = world11.getDimension(dimensionId);
+        const dimension = world13.getDimension(dimensionId);
         for (const entity of dimension.getEntities({ type: CHEST_ENTITY_TYPE_ID })) {
           this.handleEntityLoad(entity);
         }
@@ -22032,6 +23256,13 @@ var ContraptionContainerInteractionController = class {
         continue;
       }
       const location = activeStorageLocation(record.contraption, record.localLocation);
+      for (const id of record.viewers) {
+        const player = __privateGet(this, _viewerPlayers).get(id);
+        if (!player?.isValid || player.dimension.id !== record.entity.dimension.id || squaredDistance(player.getHeadLocation(), location) > 8 * 8) {
+          __privateMethod(this, _ContraptionContainerInteractionController_instances, releaseViewer_fn2).call(this, id, record.storageId);
+        }
+      }
+      if (!record.active) continue;
       if (record.lastLocation && squaredDistance(record.lastLocation, location) <= POSITION_EPSILON_SQUARED) {
         continue;
       }
@@ -22050,10 +23281,6 @@ var ContraptionContainerInteractionController = class {
     const identity = readStorageIdentity(entity);
     let record = __privateGet(this, _recordByStorageId).get(identity.storageId);
     if (!record) {
-      if (__privateGet(this, _bindingRegistrationComplete)) {
-        entity.remove();
-        return;
-      }
       record = {
         active: false,
         attached: false,
@@ -22068,13 +23295,21 @@ var ContraptionContainerInteractionController = class {
       };
       __privateGet(this, _recordByStorageId).set(record.storageId, record);
     } else {
-      assertStorageIdentity(record, identity);
       if (record.entity?.isValid && record.entity.id !== entity.id) {
         throw new Error(`Storage ID ${record.storageId} is owned by multiple loaded entities.`);
       }
+      if (record.claimed && record.ownerId !== identity.ownerId && record.unconfirmedOwners?.includes(identity.ownerId) && record.storageId === entity.id && sameLocation(record.localLocation, identity.localLocation)) {
+        entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, record.ownerId);
+      } else assertStorageIdentity(record, identity);
+      record.unconfirmedOwners = void 0;
       record.entity = entity;
     }
     __privateGet(this, _storageIdByEntityId).set(entity.id, record.storageId);
+    if (record.removedAt) {
+      __privateMethod(this, _ContraptionContainerInteractionController_instances, finishRemovedStorage_fn).call(this, record);
+      return;
+    }
+    if (!record.claimed && __privateGet(this, _bindingRegistrationComplete)) __privateMethod(this, _ContraptionContainerInteractionController_instances, checkOrphan_fn).call(this, record);
     if (record.contraption?.isValid && !record.active) __privateMethod(this, _ContraptionContainerInteractionController_instances, queueAttach_fn).call(this, record);
   }
   handleEntityRemove(entityId) {
@@ -22090,6 +23325,10 @@ var ContraptionContainerInteractionController = class {
     if (!record || record.entity?.id !== entityId) return;
     const contraption = record.contraption;
     if (contraption?.isValid) contraption.detachPersistentEntity(record.entity);
+    if (diedNatively && record.removedAt) {
+      __privateMethod(this, _ContraptionContainerInteractionController_instances, removeRecordIndexes_fn).call(this, record);
+      return;
+    }
     if (diedNatively) {
       __privateMethod(this, _ContraptionContainerInteractionController_instances, invalidateRuntimeReferences_fn).call(this, record);
       const handler = __privateGet(this, _nativeDeathHandler);
@@ -22111,19 +23350,16 @@ var ContraptionContainerInteractionController = class {
     __privateMethod(this, _ContraptionContainerInteractionController_instances, invalidateRuntimeReferences_fn).call(this, record);
   }
   registerSavedBindings(ownerId, bindings) {
-    if (__privateGet(this, _bindingRegistrationComplete)) {
-      throw new Error("Saved chest storage bindings were registered after reconciliation completed.");
-    }
     for (const binding of bindings) __privateMethod(this, _ContraptionContainerInteractionController_instances, claimBinding_fn).call(this, ownerId, binding);
   }
-  /** Remove every loaded storage entity not claimed by persisted contraption data. */
-  completeSavedBindingRegistration() {
-    if (__privateGet(this, _bindingRegistrationComplete)) return;
+  completeSavedBindingRegistration(canDropOrphan) {
+    __privateSet(this, _canDropOrphan, canDropOrphan);
     __privateSet(this, _bindingRegistrationComplete, true);
-    for (const record of [...__privateGet(this, _recordByStorageId).values()]) {
-      if (record.claimed) continue;
-      __privateMethod(this, _ContraptionContainerInteractionController_instances, removeRecordIndexes_fn).call(this, record);
-      if (record.entity?.isValid) record.entity.remove();
+    this.recheckOrphans();
+  }
+  recheckOrphans() {
+    for (const record of __privateGet(this, _recordByStorageId).values()) {
+      if (!record.claimed) __privateMethod(this, _ContraptionContainerInteractionController_instances, checkOrphan_fn).call(this, record);
     }
   }
   bindContraption(ownerId, contraption, bindings) {
@@ -22212,27 +23448,42 @@ var ContraptionContainerInteractionController = class {
     if (record.entity?.isValid) record.entity.remove();
     __privateMethod(this, _ContraptionContainerInteractionController_instances, removeUnusedStorageCarrier_fn).call(this, contraption);
   }
+  /** Stage recovery evidence without changing the parent before the manifest commits. */
+  prepareReplacementBinding(ownerId, binding) {
+    const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, requiredRecord_fn).call(this, binding.storageId);
+    assertStorageIdentity(record, { ...binding, ownerId });
+    const earlier = record.unconfirmedOwners?.filter((id) => id !== ownerId);
+    return { ...binding, previousOwnerId: ownerId, earlierOwnerIds: earlier?.length ? earlier : void 0 };
+  }
   replaceContraptionStorages(sourceOwnerId, sourceContraption, replacements) {
     const assigned = /* @__PURE__ */ new Set();
     for (const replacement of replacements) {
       for (const binding of replacement.bindings) {
-        if (!assigned.add(binding.storageId)) {
+        if (assigned.has(binding.storageId)) {
           throw new Error(`Storage ${binding.storageId} was assigned to multiple replacement assemblies.`);
         }
+        assigned.add(binding.storageId);
         const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, requiredRecord_fn).call(this, binding.storageId);
         if (record.ownerId !== sourceOwnerId || record.contraption !== sourceContraption) {
           throw new Error(`Storage ${binding.storageId} is not owned by the replaced contraption.`);
         }
+      }
+    }
+    for (const replacement of replacements) {
+      for (const binding of replacement.bindings) {
+        const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, requiredRecord_fn).call(this, binding.storageId);
         if (record.entity?.isValid) sourceContraption.detachPersistentEntity(record.entity);
         __privateGet(this, _storageIdByContraptionBlock).delete(
           contraptionBlockKey(sourceContraption.id, record.localLocation)
         );
+        record.unconfirmedOwners ?? (record.unconfirmedOwners = [sourceOwnerId]);
         record.ownerId = replacement.ownerId;
         record.localLocation = { ...binding.localLocation };
         __privateMethod(this, _ContraptionContainerInteractionController_instances, setRecordContraption_fn).call(this, record, replacement.contraption);
         record.attached = false;
         if (record.entity?.isValid) {
           record.entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, replacement.ownerId);
+          record.unconfirmedOwners = void 0;
           record.entity.setDynamicProperty(STORAGE_LOCATION_PROPERTY, { ...binding.localLocation });
         }
         __privateGet(this, _storageIdByContraptionBlock).set(
@@ -22246,31 +23497,73 @@ var ContraptionContainerInteractionController = class {
       }
     }
   }
-  settleStorages(ownerId, bindings, dimension, resolveLocation) {
+  /** An edit already committed its new topology. A late native inventory must
+   * not interrupt retirement of the source body or occupy a reused cell. */
+  settleRemovedStorages(ownerId, bindings, dimension, resolveLocation) {
     for (const binding of bindings) {
+      const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, requiredRecord_fn).call(this, binding.storageId);
+      if (record.ownerId !== ownerId || !sameLocation(record.localLocation, binding.localLocation)) {
+        throw new Error(`Storage ${binding.storageId} does not match edit owner ${ownerId}.`);
+      }
+      record.removedAt = {
+        dimensionId: dimension.id,
+        location: storageLocationFromCellCenter(resolveLocation(record.localLocation))
+      };
+      const source = record.contraption;
+      record.pendingAttachTick = void 0;
+      __privateMethod(this, _ContraptionContainerInteractionController_instances, invalidateRuntimeReferences_fn).call(this, record);
+      if (source) {
+        __privateGet(this, _storageIdByContraptionBlock).delete(contraptionBlockKey(source.id, record.localLocation));
+        if (source.isValid && record.entity?.isValid) source.detachPersistentEntity(record.entity);
+        __privateMethod(this, _ContraptionContainerInteractionController_instances, setRecordContraption_fn).call(this, record, void 0);
+        __privateMethod(this, _ContraptionContainerInteractionController_instances, removeUnusedStorageCarrier_fn).call(this, source);
+      }
+      __privateMethod(this, _ContraptionContainerInteractionController_instances, finishRemovedStorage_fn).call(this, record);
+    }
+  }
+  isSettlementPending(error) {
+    return error instanceof ChestSettlementPendingError;
+  }
+  settleStorages(ownerId, bindings, dimension, resolveLocation) {
+    const completed = __privateGet(this, _partialSettlements).get(ownerId) ?? /* @__PURE__ */ new Set();
+    const pending2 = /* @__PURE__ */ new Map();
+    for (const binding of bindings) {
+      if (completed.has(binding.storageId)) continue;
       const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, requiredRecord_fn).call(this, binding.storageId);
       if (record.ownerId !== ownerId || !sameLocation(record.localLocation, binding.localLocation)) {
         throw new Error(`Storage ${binding.storageId} does not match settlement owner ${ownerId}.`);
       }
       const entity = record.entity;
       if (!entity?.isValid || entity.dimension.id !== dimension.id) {
-        throw new Error(`Storage ${binding.storageId} is unavailable for contraption settlement.`);
+        throw new ChestSettlementPendingError(
+          `Storage ${binding.storageId} is unavailable for contraption settlement.`,
+          completed
+        );
       }
-      __privateMethod(this, _ContraptionContainerInteractionController_instances, invalidateRuntimeReferences_fn).call(this, record);
-      if (record.contraption?.isValid) record.contraption.detachPersistentEntity(entity);
-      entity.triggerEvent(ACTIVE_EVENT);
-      entity.teleport(storageLocationFromCellCenter(resolveLocation(binding.localLocation)));
-      __privateGet(this, _settlingEntityIds).add(entity.id);
-      if (!entity.kill()) {
-        __privateGet(this, _settlingEntityIds).delete(entity.id);
-        throw new Error(`Storage ${binding.storageId} could not complete native inventory settlement.`);
+      pending2.set(record, entity);
+    }
+    for (const [record, entity] of pending2) {
+      let killed = false;
+      try {
+        __privateMethod(this, _ContraptionContainerInteractionController_instances, invalidateRuntimeReferences_fn).call(this, record);
+        if (record.contraption?.isValid) record.contraption.detachPersistentEntity(entity);
+        entity.triggerEvent(ACTIVE_EVENT);
+        entity.teleport(storageLocationFromCellCenter(resolveLocation(record.localLocation)));
+        killed = __privateMethod(this, _ContraptionContainerInteractionController_instances, killStorage_fn).call(this, record, entity);
+      } catch (error) {
+        if (entity.isValid) throw error;
       }
-      system11.run(() => {
-        if (entity.isValid) entity.remove();
-      });
-      __privateMethod(this, _ContraptionContainerInteractionController_instances, removeRecordIndexes_fn).call(this, record);
+      if (!killed) {
+        throw new ChestSettlementPendingError(
+          `Storage ${record.storageId} could not complete native inventory settlement.`,
+          completed
+        );
+      }
+      completed.add(record.storageId);
+      __privateGet(this, _partialSettlements).set(ownerId, completed);
       __privateMethod(this, _ContraptionContainerInteractionController_instances, removeUnusedStorageCarrier_fn).call(this, record.contraption);
     }
+    __privateGet(this, _partialSettlements).delete(ownerId);
   }
 };
 _activeRecords = new WeakMap();
@@ -22283,9 +23576,52 @@ _viewerStorageByPlayer = new WeakMap();
 _nativeDeathEntityIds = new WeakMap();
 _settlingEntityIds = new WeakMap();
 _nativeDeathHandler = new WeakMap();
+_nativeGuard = new WeakMap();
+_viewerPlayers = new WeakMap();
+_partialSettlements = new WeakMap();
 _bindingRegistrationComplete = new WeakMap();
-_started4 = new WeakMap();
+_canDropOrphan = new WeakMap();
+_started5 = new WeakMap();
 _ContraptionContainerInteractionController_instances = new WeakSet();
+checkOrphan_fn = function(record) {
+  var _a;
+  const entity = record.entity;
+  if (!entity?.isValid || !((_a = __privateGet(this, _canDropOrphan)) == null ? void 0 : _a.call(this, record.ownerId))) return;
+  system13.runTimeout(() => {
+    var _a2;
+    if (record.claimed || record.entity !== entity || !entity.isValid || __privateGet(this, _recordByStorageId).get(record.storageId) !== record || !((_a2 = __privateGet(this, _canDropOrphan)) == null ? void 0 : _a2.call(this, record.ownerId))) return;
+    assertStorageIdentity(record, readStorageIdentity(entity));
+    entity.triggerEvent(ACTIVE_EVENT);
+    if (!__privateMethod(this, _ContraptionContainerInteractionController_instances, killStorage_fn).call(this, record, entity)) __privateMethod(this, _ContraptionContainerInteractionController_instances, checkOrphan_fn).call(this, record);
+  }, STORAGE_DETACH_TIMEOUT_TICKS);
+};
+finishRemovedStorage_fn = function(record) {
+  const entity = record.entity;
+  const target = record.removedAt;
+  if (!target || !entity?.isValid || entity.dimension.id !== target.dimensionId || __privateGet(this, _recordByStorageId).get(record.storageId) !== record) return;
+  try {
+    entity.triggerEvent(ACTIVE_EVENT);
+    entity.teleport(target.location);
+    if (__privateMethod(this, _ContraptionContainerInteractionController_instances, killStorage_fn).call(this, record, entity)) return;
+  } catch {
+  }
+  system13.runTimeout(() => __privateMethod(this, _ContraptionContainerInteractionController_instances, finishRemovedStorage_fn).call(this, record), STORAGE_DETACH_TIMEOUT_TICKS);
+};
+killStorage_fn = function(record, entity) {
+  __privateGet(this, _settlingEntityIds).add(entity.id);
+  let killed = false;
+  try {
+    killed = entity.kill();
+  } finally {
+    if (!killed) __privateGet(this, _settlingEntityIds).delete(entity.id);
+  }
+  if (!killed) return false;
+  __privateMethod(this, _ContraptionContainerInteractionController_instances, removeRecordIndexes_fn).call(this, record);
+  system13.run(() => {
+    if (entity.isValid) entity.remove();
+  });
+  return true;
+};
 claimBinding_fn = function(ownerId, binding) {
   let record = __privateGet(this, _recordByStorageId).get(binding.storageId);
   if (!record) {
@@ -22293,6 +23629,10 @@ claimBinding_fn = function(ownerId, binding) {
       active: false,
       attached: false,
       claimed: true,
+      // On reload the native write may have happened either side of the
+      // interruption. Until the actor arrives even the indexed owner is a
+      // possible native owner for the next transfer.
+      unconfirmedOwners: binding.previousOwnerId === void 0 ? void 0 : [ownerId, binding.previousOwnerId, ...binding.earlierOwnerIds ?? []],
       localLocation: { ...binding.localLocation },
       ownerId,
       pendingAttachTick: void 0,
@@ -22302,6 +23642,10 @@ claimBinding_fn = function(ownerId, binding) {
     };
     __privateGet(this, _recordByStorageId).set(binding.storageId, record);
     return record;
+  }
+  if (!record.claimed && record.entity?.isValid && record.entity.id === binding.storageId && (binding.previousOwnerId === record.ownerId || binding.earlierOwnerIds?.includes(record.ownerId)) && sameLocation(record.localLocation, binding.localLocation)) {
+    record.entity.setDynamicProperty(STORAGE_OWNER_PROPERTY, ownerId);
+    record.ownerId = ownerId;
   }
   assertStorageIdentity(record, {
     localLocation: binding.localLocation,
@@ -22318,6 +23662,7 @@ recordAt_fn = function(contraption, localLocation) {
   return storageId ? __privateGet(this, _recordByStorageId).get(storageId) : void 0;
 };
 recordForEntity_fn = function(entity) {
+  if (!entity.isValid) return void 0;
   const storageId = __privateGet(this, _storageIdByEntityId).get(entity.id) ?? entity.getDynamicProperty(STORAGE_ID_PROPERTY);
   return typeof storageId === "string" ? __privateGet(this, _recordByStorageId).get(storageId) : void 0;
 };
@@ -22352,8 +23697,8 @@ deactivate_fn = function(record) {
 };
 queueAttach_fn = function(record) {
   if (record.pendingAttachTick !== void 0) return;
-  record.pendingAttachTick = system11.currentTick;
-  system11.run(() => __privateMethod(this, _ContraptionContainerInteractionController_instances, completeQueuedAttach_fn).call(this, record));
+  record.pendingAttachTick = system13.currentTick;
+  system13.run(() => __privateMethod(this, _ContraptionContainerInteractionController_instances, completeQueuedAttach_fn).call(this, record));
 };
 completeQueuedAttach_fn = function(record) {
   const queuedTick = record.pendingAttachTick;
@@ -22364,13 +23709,13 @@ completeQueuedAttach_fn = function(record) {
   }
   const vehicle = record.entity.getComponent("minecraft:riding")?.entityRidingOn;
   if (vehicle) {
-    if (system11.currentTick - queuedTick >= STORAGE_DETACH_TIMEOUT_TICKS) {
+    if (system13.currentTick - queuedTick >= STORAGE_DETACH_TIMEOUT_TICKS) {
       record.pendingAttachTick = void 0;
       throw new Error(
         `Storage ${record.storageId} did not detach from carrier ${vehicle.id} before attaching to contraption ${record.contraption.id}.`
       );
     }
-    system11.run(() => __privateMethod(this, _ContraptionContainerInteractionController_instances, completeQueuedAttach_fn).call(this, record));
+    system13.run(() => __privateMethod(this, _ContraptionContainerInteractionController_instances, completeQueuedAttach_fn).call(this, record));
     return;
   }
   record.pendingAttachTick = void 0;
@@ -22397,6 +23742,7 @@ releasePreview_fn = function(playerId, storageId) {
 releaseViewer_fn2 = function(playerId, storageId) {
   if (__privateGet(this, _viewerStorageByPlayer).get(playerId) === storageId) {
     __privateGet(this, _viewerStorageByPlayer).delete(playerId);
+    __privateGet(this, _viewerPlayers).delete(playerId);
   }
   const record = __privateGet(this, _recordByStorageId).get(storageId);
   if (!record || !record.viewers.delete(playerId)) return;
@@ -22406,12 +23752,13 @@ releaseViewer_fn2 = function(playerId, storageId) {
 openContainer_fn = function(player, entity) {
   const record = __privateMethod(this, _ContraptionContainerInteractionController_instances, recordForEntity_fn).call(this, entity);
   if (!record?.contraption?.isValid || !record.active) {
-    throw new Error(`Container opened for invalid storage entity ${entity.id}.`);
+    return;
   }
   const previous = __privateGet(this, _viewerStorageByPlayer).get(player.id);
   if (previous && previous !== record.storageId) __privateMethod(this, _ContraptionContainerInteractionController_instances, releaseViewer_fn2).call(this, player.id, previous);
   if (record.viewers.size === 0) __privateMethod(this, _ContraptionContainerInteractionController_instances, setOpen_fn).call(this, record, true);
   record.viewers.add(player.id);
+  __privateGet(this, _viewerPlayers).set(player.id, player);
   __privateGet(this, _viewerStorageByPlayer).set(player.id, record.storageId);
 };
 closeContainer_fn = function(playerId, entity) {
@@ -22425,14 +23772,21 @@ setOpen_fn = function(record, open) {
   if (!contraption.setCubeBlockOpenState(record.localLocation, open)) {
     throw new Error(`Could not set chest ${record.storageId} open state to ${open}.`);
   }
+  const version = record.soundVersion = (record.soundVersion ?? 0) + 1;
   const dimension = contraption.body.dimension.dimension;
   const location = contraption.body.localPointToWorld(record.localLocation);
   if (open) {
     dimension.playSound("random.chestopen", location, { pitch: 1, volume: 0.5 });
     return;
   }
-  system11.runTimeout(() => {
-    dimension.playSound("random.chestclosed", location, { pitch: 1, volume: 0.5 });
+  system13.runTimeout(() => {
+    const current = record.contraption;
+    if (!current?.isValid || record.soundVersion !== version || record.viewers.size) return;
+    current.body.dimension.dimension.playSound(
+      "random.chestclosed",
+      current.body.localPointToWorld(record.localLocation),
+      { pitch: 1, volume: 0.5 }
+    );
   }, CHEST_CLOSE_SOUND_DELAY_TICKS);
 };
 invalidateRuntimeReferences_fn = function(record) {
@@ -22448,6 +23802,7 @@ invalidateRuntimeReferences_fn = function(record) {
   for (const playerId of record.viewers) {
     if (__privateGet(this, _viewerStorageByPlayer).get(playerId) === record.storageId) {
       __privateGet(this, _viewerStorageByPlayer).delete(playerId);
+      __privateGet(this, _viewerPlayers).delete(playerId);
     }
   }
   const wasOpen = record.viewers.size > 0;
@@ -22508,7 +23863,7 @@ function assertStorageIdentity(record, identity) {
   }
 }
 function activeStorageLocation(contraption, localLocation) {
-  return storageLocationFromCellCenter(contraption.body.localPointToWorld(localLocation));
+  return storageLocationFromCellCenter(contraption.displayPoint(localLocation));
 }
 function storageLocationFromCellCenter(center) {
   return {
@@ -22533,13 +23888,13 @@ function isIntegerVector3(value) {
 import {
   CommandPermissionLevel as CommandPermissionLevel2,
   CustomCommandStatus,
-  system as system13
+  system as system15
 } from "@minecraft/server";
 
 // src/ui/SettingsForm.ts
 import {
   CommandPermissionLevel,
-  system as system12
+  system as system14
 } from "@minecraft/server";
 import {
   CustomForm,
@@ -22579,7 +23934,7 @@ var pendingPlayers = /* @__PURE__ */ new Set();
 function queueTreeSettingsForm(player) {
   if (pendingPlayers.has(player.id)) return;
   pendingPlayers.add(player.id);
-  system12.runTimeout(() => void showTreeSettingsForm(player, 0), FORM_OPEN_DELAY_TICKS);
+  system14.runTimeout(() => void showTreeSettingsForm(player, 0), FORM_OPEN_DELAY_TICKS);
 }
 function canEditTreePhysicsSettings(player) {
   try {
@@ -22597,7 +23952,7 @@ async function showTreeSettingsForm(player, busyRetry) {
   const subscriptionCleanups = [];
   const cancelPendingSave = () => {
     if (pendingSaveRunId === void 0) return;
-    system12.clearRun(pendingSaveRunId);
+    system14.clearRun(pendingSaveRunId);
     pendingSaveRunId = void 0;
   };
   try {
@@ -22663,7 +24018,7 @@ async function showTreeSettingsForm(player, busyRetry) {
       const breakSpeedSubscription = breakSpeedMultiplier.subscribe(() => {
         applyFormSettings(false);
         cancelPendingSave();
-        pendingSaveRunId = system12.runTimeout(() => {
+        pendingSaveRunId = system14.runTimeout(() => {
           pendingSaveRunId = void 0;
           applyFormSettings(true);
         }, BREAK_SPEED_SAVE_DEBOUNCE_TICKS);
@@ -22765,7 +24120,7 @@ async function showTreeSettingsForm(player, busyRetry) {
     const reason = await form.show();
     if (reason === DataDrivenScreenClosedReason.UserBusy) {
       if (busyRetry < FORM_MAX_BUSY_RETRIES) {
-        system12.runTimeout(
+        system14.runTimeout(
           () => void showTreeSettingsForm(player, busyRetry + 1),
           FORM_RETRY_DELAY_TICKS
         );
@@ -22786,7 +24141,7 @@ var installed = false;
 function installTreeSettings() {
   if (installed) return;
   installed = true;
-  system13.beforeEvents.startup.subscribe((event) => {
+  system15.beforeEvents.startup.subscribe((event) => {
     event.customCommandRegistry.registerCommand({
       name: TREE_SETTINGS_COMMAND,
       description: "ui.treephysics.settings.command.description",
@@ -22858,76 +24213,77 @@ playerInteraction.setContraptionPlacementEffectHandler((contraption, block) => {
   contraptions.emitBlockPlacementEffects(contraption, block);
 });
 playerInteraction.setContraptionInteractHandler(containerInteraction);
+playerInteraction.useTreeItem = (player, contraption, block) => contraptions.useTreeItem(player, contraption, block);
 physicsWorld.setPerformanceLevelProvider(getTreePhysicsPerformanceLevel);
 physicsWorld.setCollisionShellProvider(() => getTreeObbCollisionLevel() === TREE_OBB_COLLISION_HIGH ? "solid" : "walking");
 physicsWorld.setPlayerCollisionEnabledProvider(() => getTreeObbCollisionLevel() !== TREE_OBB_COLLISION_DISABLED);
 physicsWorld.setPlayerCarryingEnabledProvider(shouldCarryPlayers);
 physicsWorld.setPlayerMountEnabledProvider(() => getTreeObbCollisionLevel() !== TREE_OBB_COLLISION_DISABLED && shouldCarryPlayers() && shouldUseSmoothPlayerCarrying());
 installTreeSettings();
-world12.afterEvents.entityLoad.subscribe((event) => {
+world14.afterEvents.entityLoad.subscribe((event) => {
   handleBlockColliderLoad(event.entity);
   handleContraptionMountLoad(event.entity);
   contraptions.handleVisualEntityLoad(event.entity);
   playerInteraction.handleVisualEntityLoad(event.entity);
   containerInteraction.handleEntityLoad(event.entity);
 });
-world12.afterEvents.playerSpawn.subscribe((event) => {
+world14.afterEvents.playerSpawn.subscribe((event) => {
   physicsWorld.handleMountPlayerSpawn(event.player);
 });
-world12.beforeEvents.playerBreakBlock.subscribe((event) => {
+world14.beforeEvents.playerBreakBlock.subscribe((event) => {
   const key = pendingKey(event.player, event.dimension, event.block.location);
   pendingBreaks.delete(key);
   if (event.player.isSneaking) return;
   let prepared;
   try {
-    prepared = treeBreakPlanner.prepare(event.block, system14.currentTick);
+    prepared = treeBreakPlanner.prepare(event.block, system16.currentTick);
   } catch {
     return;
   }
   if (!prepared) return;
-  const pending = {
+  const pending2 = {
     prepared,
-    tick: system14.currentTick,
+    tick: system16.currentTick,
     tool: cloneItemStack(event.itemStack)
   };
-  pendingBreaks.set(key, pending);
-  system14.runTimeout(() => {
-    if (pendingBreaks.get(key) === pending) pendingBreaks.delete(key);
+  pendingBreaks.set(key, pending2);
+  system16.runTimeout(() => {
+    if (pendingBreaks.get(key) === pending2) pendingBreaks.delete(key);
   }, PENDING_BREAK_CLEANUP_TICKS);
 });
-world12.afterEvents.playerPlaceBlock.subscribe((event) => {
+world14.afterEvents.playerPlaceBlock.subscribe((event) => {
   artificialTrees.markBlock(event.block);
   treeBreakPlanner.invalidateNear(event.dimension, event.block.location);
   invalidateWorldMeshBatch(event.dimension, [event.block.location]);
   wakeTreeAssembliesNear(event.dimension, event.block.location);
 });
-world12.afterEvents.playerBreakBlock.subscribe((event) => {
+world14.afterEvents.playerBreakBlock.subscribe((event) => {
   const location = event.block.location;
   const brokenTypeId = event.brokenBlockPermutation.type.id;
   if (isTreeStructuralBlock(brokenTypeId)) {
     artificialTrees.delete(event.dimension, location);
   }
   const key = pendingKey(event.player, event.dimension, location);
-  const pending = pendingBreaks.get(key);
+  const pending2 = pendingBreaks.get(key);
   pendingBreaks.delete(key);
-  const age = pending ? system14.currentTick - pending.tick : Number.POSITIVE_INFINITY;
-  const valid = pending && age <= PENDING_BREAK_MAX_AGE_TICKS && pending.prepared.brokenTypeId === brokenTypeId;
-  if (valid) pending.prepared.commit();
+  const age = pending2 ? system16.currentTick - pending2.tick : Number.POSITIVE_INFINITY;
+  const valid = pending2 && age <= PENDING_BREAK_MAX_AGE_TICKS && pending2.prepared.brokenTypeId === brokenTypeId;
+  if (valid) pending2.prepared.commit();
   else treeBreakPlanner.invalidateNear(event.dimension, location);
   invalidateWorldMeshBatch(event.dimension, [location]);
   wakeTreeAssembliesNear(event.dimension, location);
-  if (valid && pending.prepared.plan) {
-    executeTreeBreak(pending.prepared.plan, event.player, pending.tool);
+  if (valid && pending2.prepared.plan) {
+    executeTreeBreak(pending2.prepared.plan, event.player, pending2.tool);
   }
 });
-world12.afterEvents.blockExplode.subscribe((event) => {
+world14.afterEvents.blockExplode.subscribe((event) => {
   treeBreakPlanner.invalidateNear(event.dimension, event.block.location);
   invalidateWorldMeshBatch(event.dimension, [event.block.location]);
   if (isTreeStructuralBlock(event.explodedBlockPermutation.type.id)) {
     artificialTrees.delete(event.dimension, event.block.location);
   }
 });
-world12.afterEvents.playerInteractWithBlock.subscribe((event) => {
+world14.afterEvents.playerInteractWithBlock.subscribe((event) => {
   if (!event.isFirstEvent || !isWorldMeshCacheEnabled()) return;
   const dimension = event.block.dimension;
   const locations = [];
@@ -22948,11 +24304,11 @@ world12.afterEvents.playerInteractWithBlock.subscribe((event) => {
   }
   invalidateWorldMeshBatch(dimension, locations);
 });
-world12.afterEvents.pressurePlatePush.subscribe((event) => {
+world14.afterEvents.pressurePlatePush.subscribe((event) => {
   if (!isWorldMeshCacheEnabled()) return;
   invalidateWorldMeshBatch(event.dimension, [event.block.location]);
 });
-world12.afterEvents.pressurePlatePop.subscribe((event) => {
+world14.afterEvents.pressurePlatePop.subscribe((event) => {
   if (!isWorldMeshCacheEnabled()) return;
   invalidateWorldMeshBatch(event.dimension, [event.block.location]);
 });
@@ -22982,7 +24338,7 @@ physicsWorld.afterEvents.lavaEntry.subscribe((event) => {
 });
 physicsWorld.afterEvents.step.subscribe((event) => {
   contraptions.tick(event.currentTick);
-  playerInteraction.tick(event.currentTick);
+  playerInteraction.tick(event.currentTick, contraptions.hasLiveContraptions);
   if (event.currentTick % IMPACT_COOLDOWN_PRUNE_INTERVAL_TICKS === 0) {
     pruneImpactCooldowns();
   }
@@ -22998,6 +24354,7 @@ installPistonContraptionPhysics(externalEffects, (block) => {
   treeBreakPlanner.invalidateNear(dimension, to);
 });
 containerInteraction.start();
+system16.run(resumeNestReleases);
 playerInteraction.start();
 physicsWorld.start();
 function executeTreeBreak(plan, player, tool) {
@@ -23006,10 +24363,11 @@ function executeTreeBreak(plan, player, tool) {
     return;
   }
   const physicsDimension = configurePhysicsDimension(plan.dimension);
-  const motion = createChopMotion(player, plan.breakLocation);
+  const motion = plan.horizontalCut ? void 0 : createChopMotion(player, plan.breakLocation);
   let created = 0;
   for (const component of plan.components) {
     let contraption;
+    let preparedRemoval;
     try {
       const containsAddonTreeBlocks = component.blocks.some(
         (block) => (block.kind === "log" || block.kind === "leaf") && !isVanillaTypeId(block.typeId)
@@ -23017,11 +24375,12 @@ function executeTreeBreak(plan, player, tool) {
       const sourceBlocks = containsAddonTreeBlocks ? component.blocks.filter(
         (block) => block.kind !== "attachment" || isCollidingTreeAttachment(block.typeId)
       ) : component.blocks;
-      const preparedRemoval = prepareTreeWorldRemoval(
+      preparedRemoval = prepareTreeWorldRemoval(
         plan.dimension,
         sourceBlocks,
         invalidateWorldMeshBatch
       );
+      preparedRemoval.captureNests();
       const liveBlocks = preparedRemoval.snapshots;
       const lowPerformance = getTreePhysicsPerformanceLevel() === TREE_PHYSICS_PERFORMANCE_LOW;
       const branchPruningPlan = lowPerformance ? createLowPerformanceBranchPruningPlan(
@@ -23049,13 +24408,13 @@ function executeTreeBreak(plan, player, tool) {
         (block) => createContraptionBlock(block, plan.breakLocation)
       );
       contraption = physicsDimension.createContraption({
-        angularVelocity: motion.angularVelocity,
+        angularVelocity: motion?.angularVelocity,
         blocks: contraptionBlocks,
         foliageTint,
         location: blockCenter(plan.breakLocation),
         name: "Felled tree",
         runtimeRepresentation: createTreeLeafPhysicsRuntimeRepresentation(leafPhysicsPlan),
-        velocity: motion.velocity,
+        velocity: motion?.velocity,
         visualEntityTags: [createContraptionVisualTag(persistenceId, visualGeneration)]
       });
       const logCount = contraptionSnapshots.filter((block) => block.kind === "log").length;
@@ -23083,6 +24442,7 @@ function executeTreeBreak(plan, player, tool) {
       contraptions.commitRegistration(contraption);
       created++;
     } catch {
+      preparedRemoval?.cancel();
       contraption?.remove();
     }
   }
@@ -23163,11 +24523,14 @@ function createChopMotion(player, breakLocation) {
   };
 }
 function invalidateWorldMesh(dimension, location) {
+  playerInteraction.invalidateRays(dimension.id, [location]);
   if (!isWorldMeshCacheEnabled()) return;
   physicsWorld.invalidateWorldMesh(dimension, location, 0);
 }
 function invalidateWorldMeshBatch(dimension, locations) {
-  if (locations.length === 0 || !isWorldMeshCacheEnabled()) return;
+  if (locations.length === 0) return;
+  playerInteraction.invalidateRays(dimension.id, locations);
+  if (!isWorldMeshCacheEnabled()) return;
   physicsWorld.invalidateWorldMeshBatch(dimension, locations);
 }
 function isWorldMeshCacheEnabled() {

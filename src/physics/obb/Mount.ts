@@ -209,6 +209,14 @@ export class MountObb {
     if (binding) this.#release(binding);
   }
 
+  /** A rider's motion is integrated by the seat, including the next upward sweep. */
+  bounceRider(playerId: string, speed: number): void {
+    const binding = this.#bindings.get(playerId);
+    if (!binding?.grounded) return;
+    binding.grounded = false;
+    binding.verticalVelocity = speed;
+  }
+
   dispose(): void {
     this.#releaseAll();
   }

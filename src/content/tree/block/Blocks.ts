@@ -21,11 +21,13 @@ const ATTACHMENT_TYPE_IDS = new Set([
   "minecraft:hanging_roots",
   "minecraft:mangrove_propagule",
   "minecraft:pale_hanging_moss",
-  "minecraft:vine"
+  "minecraft:vine",
+  "minecraft:shelf_mushroom"
 ]);
 
 const COLLIDING_ATTACHMENT_TYPE_IDS = new Set([
-  "minecraft:bee_nest"
+  "minecraft:bee_nest",
+  "minecraft:shelf_mushroom"
 ]);
 
 const FRAGILE_PLANT_ATTACHMENT_TYPE_IDS = new Set([
@@ -58,6 +60,17 @@ const LEGACY_LEAF_ITEMS: Readonly<Record<string, string>> = {
 };
 
 export type BlockStates = Readonly<Record<string, boolean | number | string>>;
+
+// The cap faces away from its host. North is the unrotated model (host to the south).
+export function shelfMushroomQuarterTurns(states: BlockStates): number | undefined {
+  switch (states["minecraft:cardinal_direction"] ?? states.cardinal_direction) {
+    case "north": return 0;
+    case "east": return 1;
+    case "south": return 2;
+    case "west": return 3;
+    default: return undefined;
+  }
+}
 /** Tree blocks plus the small set of ordinary blocks retained by Stage 2. */
 export type TreeBlockKind = "attachment" | "block" | "leaf" | "log" | "root";
 
@@ -68,6 +81,7 @@ export interface TreeBlockMapColor {
 }
 
 export interface CapturedTreeBlock {
+  nestStructure?: string;
   kind: TreeBlockKind;
   location: Vector3;
   mapColor?: TreeBlockMapColor;

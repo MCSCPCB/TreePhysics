@@ -416,19 +416,33 @@ function isLocationRetainedByShadowScan(
   return false;
 }
 
+function scanVolume(bounds: IntegerBounds): BlockVolume {
+  return new BlockVolume(
+    { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
+    { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ }
+  );
+}
+
+/** Only positive proof of air may skip a cache audit. Unknown is not air. */
+export function isWorldScanEmpty(dimension: Dimension, bounds: IntegerBounds): boolean {
+  if (typeof dimension.containsBlock !== "function") return false;
+  try {
+    return dimension.containsBlock(scanVolume(bounds), WORLD_SCAN_NON_AIR_FILTER, false) === false;
+  } catch {
+    return false;
+  }
+}
+
 export function getBatchWorldScanLocations(
   dimension: Dimension,
   bounds: IntegerBounds,
-  coverage: WorldScanCoverage
+  coverage: WorldScanCoverage,
+  allowUnloadedChunks = true
 ): Vector3[] | undefined {
   if (typeof dimension.getBlocks !== "function") return undefined;
   const locations: Vector3[] = [];
   try {
-    const volume = new BlockVolume(
-      { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
-      { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ }
-    );
-    const matches = dimension.getBlocks(volume, WORLD_SCAN_NON_AIR_FILTER, true);
+    const matches = dimension.getBlocks(scanVolume(bounds), WORLD_SCAN_NON_AIR_FILTER, allowUnloadedChunks);
     for (const location of matches.getBlockLocationIterator()) {
       if (isLocationCoveredByWorldScan(coverage, location)) locations.push(location);
     }

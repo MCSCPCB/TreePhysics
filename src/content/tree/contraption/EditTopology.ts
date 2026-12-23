@@ -147,7 +147,7 @@ export class TreeEditTopologyIndex {
       if (!removed) return false;
       const kind = treeBlockKind(removed.typeId);
       if (kind === "log") {
-        const logNeighbors = this.#faceLogNeighbors(removedKey, removedKeys);
+        const logNeighbors = this.#logNeighbors(removedKey, removedKeys);
         if (logNeighbors.length > 1) {
           const result = this.#logsConnectTargets(
             logNeighbors[0]!,
@@ -245,7 +245,7 @@ export class TreeEditTopologyIndex {
     return { complete: false, visited: visited.size };
   }
 
-  /** Face-adjacency BFS through surviving logs proving startKey reaches every target. */
+  /** 26-neighbor BFS through surviving logs proving startKey reaches every target. */
   #logsConnectTargets(
     startKey: number,
     targets: Set<number>,
@@ -257,7 +257,7 @@ export class TreeEditTopologyIndex {
     targets.delete(startKey);
     for (let index = 0; index < queue.length && targets.size > 0; index++) {
       if (visited.size > budget) return { complete: false, visited: visited.size };
-      for (const neighborKey of this.#neighborKeys(queue[index]!, FACE_OFFSET_DELTAS)) {
+      for (const neighborKey of this.#neighborKeys(queue[index]!, SUPPORT_OFFSET_DELTAS)) {
         if (removedKeys.has(neighborKey) || visited.has(neighborKey)) continue;
         const neighbor = this.#blocksByKey.get(neighborKey);
         if (!neighbor || treeBlockKind(neighbor.typeId) !== "log") continue;
@@ -269,9 +269,9 @@ export class TreeEditTopologyIndex {
     return { complete: targets.size === 0, visited: visited.size };
   }
 
-  #faceLogNeighbors(key: number, removedKeys: ReadonlySet<number>): number[] {
+  #logNeighbors(key: number, removedKeys: ReadonlySet<number>): number[] {
     const result: number[] = [];
-    for (const neighborKey of this.#neighborKeys(key, FACE_OFFSET_DELTAS)) {
+    for (const neighborKey of this.#neighborKeys(key, SUPPORT_OFFSET_DELTAS)) {
       if (removedKeys.has(neighborKey)) continue;
       const neighbor = this.#blocksByKey.get(neighborKey);
       if (neighbor && treeBlockKind(neighbor.typeId) === "log") result.push(neighborKey);
@@ -285,7 +285,7 @@ export class TreeEditTopologyIndex {
 }
 
 /**
- * Logs form components through face adjacency. Leaves retain the existing
+ * Logs connect through faces, edges and corners. Leaves retain the existing
  * 26-neighbor support behavior and are assigned to one log component without
  * joining separate trunks back together. Pure tree fragments without a log
  * become normal leaf/attachment break effects.
@@ -326,7 +326,7 @@ export function createTreeEditTopologyPlan(
       const block = blocksByKey.get(key)!;
       ownerByKey.set(key, componentIndex);
       component.blocks.push(block);
-      for (const delta of FACE_OFFSET_DELTAS) {
+      for (const delta of SUPPORT_OFFSET_DELTAS) {
         const neighborKey = key + delta;
         if (!unvisitedLogs.delete(neighborKey)) continue;
         queue.push(neighborKey);

@@ -51,6 +51,86 @@ var AXIS_ORDERS = [
   ["z", "y", "x"]
 ];
 function meshVoxels(locations) {
+  if (!locations.length) return [];
+  let { x, y, z } = locations[0];
+  let maxX = x, maxY = y, maxZ = z;
+  for (const cell of locations) {
+    x = Math.min(x, cell.x);
+    y = Math.min(y, cell.y);
+    z = Math.min(z, cell.z);
+    maxX = Math.max(maxX, cell.x);
+    maxY = Math.max(maxY, cell.y);
+    maxZ = Math.max(maxZ, cell.z);
+  }
+  const size = { x: maxX - x + 1, y: maxY - y + 1, z: maxZ - z + 1 };
+  const stride = { x: 1, z: size.x + 1, y: (size.x + 1) * (size.z + 1) };
+  const volume = stride.y * (size.y + 1);
+  if (volume > 65536 || volume > locations.length * 128) return meshSparseVoxels(locations);
+  const cells = new Uint8Array(volume);
+  let count = 0;
+  for (const cell of locations) {
+    const index = cell.x - x + (cell.y - y) * stride.y + (cell.z - z) * stride.z;
+    if (!cells[index]) count++;
+    cells[index] = 1;
+  }
+  const min = { x, y, z };
+  if (count === size.x * size.y * size.z) return [{ min, size }];
+  let minima = 0, maxima = 0;
+  for (let i = 0; i < volume; i++) {
+    if (!cells[i]) continue;
+    if (!cells[i - 1] && !cells[i - stride.z] && !cells[i - stride.y]) minima++;
+    if (!cells[i + 1] && !cells[i + stride.z] && !cells[i + stride.y]) maxima++;
+  }
+  const lowerBound = Math.max(minima, maxima);
+  const remaining = new Uint8Array(volume);
+  let best;
+  nextOrder: for (const [a2, b2, c2] of AXIS_ORDERS) {
+    remaining.set(cells);
+    const da = stride[a2], db = stride[b2], dc = stride[c2];
+    const width = size[a2], height = size[b2], depth = size[c2];
+    const boxes = [];
+    for (let k = 0; k < depth; k++) {
+      for (let j = 0; j < height; j++) {
+        for (let i = 0, p = k * dc + j * db; i < width; i++, p += da) {
+          if (!remaining[p]) continue;
+          if (best && boxes.length + 1 >= best.length) continue nextOrder;
+          let na = 1, nb = 1, nc = 1;
+          while (remaining[p + na * da]) na++;
+          growB: for (; ; nb++) {
+            for (let u = 0; u < na; u++) {
+              if (!remaining[p + nb * db + u * da]) break growB;
+            }
+          }
+          growC: for (; ; nc++) {
+            for (let v = 0; v < nb; v++) {
+              for (let u = 0; u < na; u++) {
+                if (!remaining[p + nc * dc + v * db + u * da]) break growC;
+              }
+            }
+          }
+          for (let w = 0; w < nc; w++) {
+            for (let v = 0; v < nb; v++) {
+              for (let u = 0; u < na; u++) remaining[p + w * dc + v * db + u * da] = 0;
+            }
+          }
+          const start = { ...min };
+          start[a2] += i;
+          start[b2] += j;
+          start[c2] += k;
+          const extent = { x: 1, y: 1, z: 1 };
+          extent[a2] = na;
+          extent[b2] = nb;
+          extent[c2] = nc;
+          boxes.push({ min: start, size: extent });
+        }
+      }
+    }
+    if (!best || boxes.length < best.length) best = boxes;
+    if (best.length === lowerBound) break;
+  }
+  return best;
+}
+function meshSparseVoxels(locations) {
   let best;
   for (const order of AXIS_ORDERS) {
     const candidate = meshVoxelsInAxisOrder(locations, order);
@@ -86,11 +166,10 @@ function meshVoxelsInAxisOrder(locations, order) {
   return boxes;
 }
 function canGrowBox(remaining, start, size, axis) {
-  for (let y = 0; y < size.y; y++) {
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
+  for (let y = 0; y < (axis === "y" ? 1 : size.y); y++) {
+    for (let z = 0; z < (axis === "z" ? 1 : size.z); z++) {
+      for (let x = 0; x < (axis === "x" ? 1 : size.x); x++) {
         const offset = { x, y, z };
-        if (offset[axis] !== 0) continue;
         offset[axis] = size[axis];
         if (!remaining.has(blockKey({
           x: start.x + offset.x,
@@ -301,6 +380,7 @@ function createVoxelColliderChildren(boxes, collisionResponse) {
 }
 function createPartialColliderChildren(block, shape) {
   return shape.map((box2) => ({
+    blockMaterialTypeId: block.typeId === "minecraft:shelf_mushroom" ? block.typeId : void 0,
     collider: {
       size: {
         x: box2.max.x - box2.min.x,
@@ -429,7 +509,7 @@ function raycastContraptionGrid(blockAt, origin, direction, maximumDistance, opt
   for (let step = 0; step < maximumSteps; step++) {
     const block = step === 0 && skipStartingCell ? void 0 : blockAt(x, y, z);
     if (block) {
-      const hit = rayUnitAabbHit(origin, ray, x, y, z, maximumDistance);
+      const hit = rayCellHit(origin, ray, x, y, z, maximumDistance, block, options?.selection);
       if (hit) {
         return {
           block,
@@ -469,12 +549,21 @@ function firstBoundaryDistance(origin, direction, cell, step) {
   const boundary = cell + (step > 0 ? 0.5 : -0.5);
   return Math.max(0, (boundary - origin) / direction);
 }
-function rayUnitAabbHit(origin, direction, x, y, z, maximumDistance) {
+function rayCellHit(origin, direction, x, y, z, maximumDistance, block, selection) {
   let near = 0;
   let far = maximumDistance;
   let normal = dominantOppositeNormal(direction);
   const min = { x: x - 0.5, y: y - 0.5, z: z - 0.5 };
   const max = { x: x + 0.5, y: y + 0.5, z: z + 0.5 };
+  if (block.typeId === "minecraft:shelf_mushroom" && Array.isArray(block.collisionShape)) {
+    const box2 = block.collisionShape[0];
+    min.x += box2.min.x;
+    min.y += selection ? ((block.visual?.state ?? 0) >= 4 ? 6 : 8) / 16 : box2.min.y;
+    min.z += box2.min.z;
+    max.x = x - 0.5 + box2.max.x;
+    max.y = y - 0.5 + box2.max.y;
+    max.z = z - 0.5 + box2.max.z;
+  }
   for (const axis of AXES) {
     const component = direction[axis];
     if (Math.abs(component) < DIRECTION_EPSILON) {
@@ -526,7 +615,7 @@ var ContraptionSpatialIndex = class {
     __privateAdd(this, _memberships, /* @__PURE__ */ new Map());
   }
   update(contraption) {
-    const bounds = toSpatialCellBounds(contraption.body.getAabb());
+    const bounds = toSpatialCellBounds(contraption.raycastBounds ?? contraption.body.getAabb());
     const previous = __privateGet(this, _memberships).get(contraption.id);
     if (previous && cellBoundsEqual(previous.bounds, bounds)) return;
     if (previous) __privateMethod(this, _ContraptionSpatialIndex_instances, removeFromCells_fn).call(this, previous.contraption, previous.bounds);
@@ -573,7 +662,7 @@ var ContraptionSpatialIndex = class {
     });
     return [...candidates].filter((contraption) => {
       if (!contraption.isValid) return false;
-      const bounds = contraption.body.getAabb();
+      const bounds = contraption.raycastBounds ?? contraption.body.getAabb();
       return rayIntersectsAabb(
         origin,
         ray,
@@ -688,7 +777,11 @@ var TREE_FRAGMENT_FAMILIES = [
   "mangrove",
   "pale_oak",
   "azalea",
-  "flowering_azalea"
+  "flowering_azalea",
+  "poplar",
+  "red_poplar",
+  "orange_poplar",
+  "yellow_poplar"
 ];
 var TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
   "bee_nest",
@@ -699,7 +792,8 @@ var TREE_ATTACHMENT_FRAGMENT_FAMILIES = [
   "vine",
   "mangrove_roots",
   "muddy_mangrove_roots",
-  "creaking_heart"
+  "creaking_heart",
+  "shelf_mushroom"
 ];
 var TREE_LOG_FRAGMENT_TYPE_IDS = [
   "minecraft:log",
@@ -739,7 +833,11 @@ var TREE_LOG_FRAGMENT_TYPE_IDS = [
   "minecraft:stripped_dark_oak_wood",
   "minecraft:stripped_cherry_wood",
   "minecraft:stripped_mangrove_wood",
-  "minecraft:stripped_pale_oak_wood"
+  "minecraft:stripped_pale_oak_wood",
+  "minecraft:poplar_log",
+  "minecraft:stripped_poplar_log",
+  "minecraft:poplar_wood",
+  "minecraft:stripped_poplar_wood"
 ];
 var TREE_LEAF_FRAGMENT_TYPE_IDS = [
   "minecraft:leaves",
@@ -755,7 +853,10 @@ var TREE_LEAF_FRAGMENT_TYPE_IDS = [
   "minecraft:pale_oak_leaves",
   "minecraft:azalea_leaves",
   "minecraft:azalea_leaves_flowered",
-  "minecraft:flowering_azalea_leaves"
+  "minecraft:flowering_azalea_leaves",
+  "minecraft:red_poplar_leaves",
+  "minecraft:orange_poplar_leaves",
+  "minecraft:yellow_poplar_leaves"
 ];
 var TREE_LOG_STATE_AXIS_Y = 2;
 var TREE_LOG_STATE_AXIS_Z = 4;
@@ -1371,6 +1472,7 @@ function fragmentColormapKind(fragment, biomeKind) {
     if (family === "spruce") return FOLIAGE_COLORMAP_EVERGREEN;
     if (family === "birch") return FOLIAGE_COLORMAP_BIRCH;
     if (family === "cherry" || family === "pale_oak" || family === "azalea" || family === "flowering_azalea") return FOLIAGE_COLORMAP_DISABLED;
+    if (family === "red_poplar" || family === "orange_poplar" || family === "yellow_poplar") return FOLIAGE_COLORMAP_DISABLED;
     return biomeKind;
   }
   if (fragment.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID) {
@@ -1500,48 +1602,51 @@ function createDefaultContraptionBuoyancyPoints(blocks) {
     volume: normalizeBlockBuoyancyVolume(block)
   })).filter((point) => point.volume > 0);
 }
+var CellInertia = class {
+  constructor() {
+    this.xx = 0;
+    this.yy = 0;
+    this.zz = 0;
+    this.xy = 0;
+    this.xz = 0;
+    this.yz = 0;
+  }
+  add({ x, y, z }, m) {
+    this.xx += m * (y * y + z * z + 1 / 6);
+    this.yy += m * (x * x + z * z + 1 / 6);
+    this.zz += m * (x * x + y * y + 1 / 6);
+    this.xy -= m * x * y;
+    this.xz -= m * x * z;
+    this.yz -= m * y * z;
+  }
+  centered(m, { x, y, z }) {
+    const xy = this.xy + m * x * y, xz = this.xz + m * x * z, yz = this.yz + m * y * z;
+    return {
+      m00: this.xx - m * (y * y + z * z),
+      m01: xy,
+      m02: xz,
+      m10: xy,
+      m11: this.yy - m * (x * x + z * z),
+      m12: yz,
+      m20: xz,
+      m21: yz,
+      m22: this.zz - m * (x * x + y * y)
+    };
+  }
+};
 function computeContraptionMassProperties(blocks) {
   let mass = 0;
   const moment = { x: 0, y: 0, z: 0 };
+  const inertia = new CellInertia();
   for (const block of blocks) {
-    const blockMass = block.mass ?? DEFAULT_OTHER_BLOCK_MASS2;
-    mass += blockMass;
-    moment.x += block.localLocation.x * blockMass;
-    moment.y += block.localLocation.y * blockMass;
-    moment.z += block.localLocation.z * blockMass;
+    const m = block.mass ?? DEFAULT_OTHER_BLOCK_MASS2;
+    mass += m;
+    moment.x += block.localLocation.x * m;
+    moment.y += block.localLocation.y * m;
+    moment.z += block.localLocation.z * m;
+    inertia.add(block.localLocation, m);
   }
-  return { mass, moment };
-}
-function computeContraptionInertia(collider, mass) {
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let minZ = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  let maxZ = Number.NEGATIVE_INFINITY;
-  for (const child of collider.children) {
-    if (child.collider.type !== "box") continue;
-    const size = child.collider.size ?? {
-      x: (child.collider.halfExtents?.x ?? 0.5) * 2,
-      y: (child.collider.halfExtents?.y ?? 0.5) * 2,
-      z: (child.collider.halfExtents?.z ?? 0.5) * 2
-    };
-    const location = child.location ?? { x: 0, y: 0, z: 0 };
-    minX = Math.min(minX, location.x - size.x / 2);
-    minY = Math.min(minY, location.y);
-    minZ = Math.min(minZ, location.z - size.z / 2);
-    maxX = Math.max(maxX, location.x + size.x / 2);
-    maxY = Math.max(maxY, location.y + size.y);
-    maxZ = Math.max(maxZ, location.z + size.z / 2);
-  }
-  const sizeX = maxX - minX;
-  const sizeY = maxY - minY;
-  const sizeZ = maxZ - minZ;
-  return {
-    x: mass * (sizeY * sizeY + sizeZ * sizeZ) / 12,
-    y: mass * (sizeX * sizeX + sizeZ * sizeZ) / 12,
-    z: mass * (sizeY * sizeY + sizeX * sizeX) / 12
-  };
+  return { mass, moment, inertia };
 }
 function classifyBlockPhysicsDefaults(typeId) {
   const name = typeId.slice(typeId.indexOf(":") + 1);
@@ -4533,13 +4638,13 @@ function createContraptionRotationSweepBounds(previousFrame, frame, localBounds)
     max: { x: Math.max(previousFrame.origin.x, frame.origin.x) + radius, y: Math.max(previousFrame.origin.y, frame.origin.y) + radius, z: Math.max(previousFrame.origin.z, frame.origin.z) + radius }
   };
 }
-function getDescriptorBounds(boxes, rotate) {
+function getDescriptorBounds(boxes, rotate2) {
   if (boxes.length === 0) return void 0;
   const min = { x: Number.POSITIVE_INFINITY, y: Number.POSITIVE_INFINITY, z: Number.POSITIVE_INFINITY };
   const max = { x: Number.NEGATIVE_INFINITY, y: Number.NEGATIVE_INFINITY, z: Number.NEGATIVE_INFINITY };
   for (const box2 of boxes) {
-    const center = add(box2.descriptor.localLocation, rotate({ x: 0, y: box2.descriptor.size.y / 2, z: 0 }, box2.descriptor.localRotation));
-    const extent = getRotatedBoxAabbExtent(box2.descriptor.size, box2.descriptor.localRotation, rotate);
+    const center = add(box2.descriptor.localLocation, rotate2({ x: 0, y: box2.descriptor.size.y / 2, z: 0 }, box2.descriptor.localRotation));
+    const extent = getRotatedBoxAabbExtent(box2.descriptor.size, box2.descriptor.localRotation, rotate2);
     min.x = Math.min(min.x, center.x - extent.x);
     min.y = Math.min(min.y, center.y - extent.y);
     min.z = Math.min(min.z, center.z - extent.z);
@@ -4549,13 +4654,13 @@ function getDescriptorBounds(boxes, rotate) {
   }
   return { max, min };
 }
-function getRotatedBoxAabbExtent(size, rotation, rotate = (value, _rotation) => value) {
+function getRotatedBoxAabbExtent(size, rotation, rotate2 = (value, _rotation) => value) {
   const halfWidth = size.x / 2;
   const halfHeight = size.y / 2;
   const halfDepth = size.z / 2;
-  const sideways = rotate({ x: 1, y: 0, z: 0 }, rotation);
-  const normal = rotate({ x: 0, y: 1, z: 0 }, rotation);
-  const forward = rotate({ x: 0, y: 0, z: 1 }, rotation);
+  const sideways = rotate2({ x: 1, y: 0, z: 0 }, rotation);
+  const normal = rotate2({ x: 0, y: 1, z: 0 }, rotation);
+  const forward = rotate2({ x: 0, y: 0, z: 1 }, rotation);
   return { x: Math.abs(sideways.x) * halfWidth + Math.abs(normal.x) * halfHeight + Math.abs(forward.x) * halfDepth, y: Math.abs(sideways.y) * halfWidth + Math.abs(normal.y) * halfHeight + Math.abs(forward.y) * halfDepth, z: Math.abs(sideways.z) * halfWidth + Math.abs(normal.z) * halfHeight + Math.abs(forward.z) * halfDepth };
 }
 
@@ -5919,11 +6024,11 @@ function createStairBoxes(shape, upsideDown) {
   }
   return [fullHalf, ...stepBoxes];
 }
-function getStairCornerQuarterBox(side, minY, maxY) {
-  return side === "max" ? box(0.5, minY, 0.5, 1, maxY, 1) : box(0, minY, 0.5, 0.5, maxY, 1);
+function getStairCornerQuarterBox(side2, minY, maxY) {
+  return side2 === "max" ? box(0.5, minY, 0.5, 1, maxY, 1) : box(0, minY, 0.5, 0.5, maxY, 1);
 }
-function getStairCornerBackHalfBox(side, minY, maxY) {
-  return side === "max" ? box(0.5, minY, 0, 1, maxY, 0.5) : box(0, minY, 0, 0.5, maxY, 0.5);
+function getStairCornerBackHalfBox(side2, minY, maxY) {
+  return side2 === "max" ? box(0.5, minY, 0, 1, maxY, 0.5) : box(0, minY, 0, 0.5, maxY, 0.5);
 }
 function getStairCornerSide(relativeTurns) {
   return relativeTurns === 3 ? "max" : "min";
@@ -6246,6 +6351,11 @@ function resolveCocoaBoxes(block) {
   const boxByAge = age <= 0 ? modelBox(6, 7, 11, 10, 12, 15) : age === 1 ? modelBox(5, 5, 9, 11, 12, 15) : modelBox(4, 3, 7, 12, 12, 15);
   return rotateBoxesY([boxByAge], getDirectionQuarterTurns(getNumberState(block, "direction", 0)));
 }
+function resolveShelfMushroomBoxes(block) {
+  const large = getFirstNumberState(block, ["growth", "minecraft:growth"], 0) === 1;
+  const box2 = large ? modelBox(1, 4, 6, 15, 11, 16) : modelBox(3, 4, 9, 13, 11, 16);
+  return rotateBoxesY([box2], getCardinalDirectionQuarterTurns(block) + 2);
+}
 function resolveBigDripleafShape(block) {
   const isHead = getPermutationState(block, "big_dripleaf_head") ?? getPermutationState(block, "minecraft:big_dripleaf_head");
   if (isHead === 0 || isHead === false) {
@@ -6457,7 +6567,7 @@ function isNoCollisionBlock(typeName, block) {
   return isNoCollisionTypeName(typeName) || hasBlockTag(block, "rail");
 }
 function isNoCollisionTypeName(typeName) {
-  if (isFlowerPotBlock(typeName) || isAzaleaBlock(typeName) || isHangingSignBlock(typeName) || typeName === "flowering_azalea_leaves" || typeName === "chorus_flower" || typeName === "chorus_flower_dead" || typeName === "mangrove_roots" || typeName === "muddy_mangrove_roots") {
+  if (isFlowerPotBlock(typeName) || isAzaleaBlock(typeName) || isHangingSignBlock(typeName) || typeName === "flowering_azalea_leaves" || typeName === "chorus_flower" || typeName === "chorus_flower_dead" || typeName === "shelf_mushroom" || typeName === "mangrove_roots" || typeName === "muddy_mangrove_roots") {
     return false;
   }
   if (NO_COLLISION_TYPE_NAMES.has(typeName) || hasAnySuffix(typeName, NO_COLLISION_SUFFIXES)) {
@@ -6766,7 +6876,7 @@ function getVanillaCollisionResolutionPlan(typeId) {
   if (isNoCollisionTypeName(typeName)) {
     return resolutionPlan(typeName, "manual-no-collision", false, false, false);
   }
-  if (typeName === "ladder" || isHangingSignBlock(typeName) || isPressurePlateBlock(typeName) || isSnowLayerBlock(typeName) || isRodBlock(typeName) || isChainBlock(typeName) || typeName === "composter" || typeName === "hopper" || isAnvilBlock(typeName) || isLanternBlock(typeName) || isLecternBlock(typeName) || typeName === "grindstone" || typeName === "turtle_egg" || typeName === "sea_pickle" || typeName === "pointed_dripstone" || typeName === "cocoa" || typeName === "big_dripleaf" || isPistonBlock(typeName) || typeName === "piston_head" || typeName === "piston_arm_collision" || isHeadBlock(typeName) || typeName === "amethyst_cluster" || typeName === "large_amethyst_bud" || typeName === "medium_amethyst_bud" || typeName === "small_amethyst_bud" || typeName === "pitcher_plant" || SHELF_TYPE_NAMES.has(typeName) || isCandleBlock(typeName) || isCakeBlock(typeName) || isEndPortalFrameBlock(typeName) || isSlabBlock(typeName) || isTrapdoorBlock(typeName) || isDoorBlock(typeName) || isFenceGateBlock(typeName)) {
+  if (typeName === "ladder" || isHangingSignBlock(typeName) || isPressurePlateBlock(typeName) || isSnowLayerBlock(typeName) || isRodBlock(typeName) || isChainBlock(typeName) || typeName === "composter" || typeName === "hopper" || isAnvilBlock(typeName) || isLanternBlock(typeName) || isLecternBlock(typeName) || typeName === "grindstone" || typeName === "turtle_egg" || typeName === "sea_pickle" || typeName === "pointed_dripstone" || typeName === "cocoa" || typeName === "shelf_mushroom" || typeName === "big_dripleaf" || isPistonBlock(typeName) || typeName === "piston_head" || typeName === "piston_arm_collision" || isHeadBlock(typeName) || typeName === "amethyst_cluster" || typeName === "large_amethyst_bud" || typeName === "medium_amethyst_bud" || typeName === "small_amethyst_bud" || typeName === "pitcher_plant" || SHELF_TYPE_NAMES.has(typeName) || isCandleBlock(typeName) || isCakeBlock(typeName) || isEndPortalFrameBlock(typeName) || isSlabBlock(typeName) || isTrapdoorBlock(typeName) || isDoorBlock(typeName) || isFenceGateBlock(typeName)) {
     return resolutionPlan(typeName, "manual-state", true, false, false);
   }
   if (isCarpetBlock(typeName) || isDaylightDetectorBlock(typeName) || isBedBlock(typeName) || isFarmlandLikeBlock(typeName) || isMudBlock(typeName) || isChestLikeBlock(typeName) || typeName === "honey_block" || typeName === "soul_sand" || typeName === "cactus" || typeName === "enchanting_table" || typeName === "stonecutter" || typeName === "stonecutter_block" || typeName === "campfire" || typeName === "soul_campfire" || typeName === "lily_pad" || typeName === "dragon_egg" || typeName === "decorated_pot" || typeName === "conduit" || isCauldronBlock(typeName) || typeName === "brewing_stand" || typeName === "bamboo" || typeName === "bell" || isAzaleaBlock(typeName) || isCandleCakeBlock(typeName) || typeName === "heavy_core" || typeName === "sniffer_egg" || typeName === "dried_ghast" || isCopperGolemStatueBlock(typeName) || isFlowerPotBlock(typeName) || isSculkHalfHeightBlock(typeName) || typeName === "unpowered_repeater" || typeName === "powered_repeater" || typeName === "unpowered_comparator" || typeName === "powered_comparator" || typeName.endsWith("_repeater") || typeName.endsWith("_comparator")) {
@@ -6792,6 +6902,7 @@ function resolutionPlan(typeName, source, stateDependent, neighborDependent, con
 function getResolutionEvidence(typeName, source) {
   if (source === "sable-static") return "sable";
   if (source === "bedrock-generated") return "bedrock";
+  if (typeName === "shelf_mushroom" && source === "manual-state") return "bedrock";
   if (SABLE_COLLISION_BLOCK_RECORDS[typeName] && (source === "manual-neighbor" || source === "manual-context" || source === "manual-state" && isVerifiedSableStateRule(typeName))) {
     return "sable";
   }
@@ -6941,6 +7052,9 @@ function resolveBlockCollisionShape(block) {
   }
   if (typeName === "cocoa") {
     return partialShape(resolveCocoaBoxes(block));
+  }
+  if (typeName === "shelf_mushroom") {
+    return partialShape(resolveShelfMushroomBoxes(block));
   }
   if (typeName === "bamboo") {
     return partialShape([modelBox(7, 0, 7, 9, 16, 9)]);
@@ -7627,6 +7741,13 @@ var MountObb = class {
   releasePlayer(playerId) {
     const binding = __privateGet(this, _bindings).get(playerId);
     if (binding) __privateMethod(this, _MountObb_instances, release_fn).call(this, binding);
+  }
+  /** A rider's motion is integrated by the seat, including the next upward sweep. */
+  bounceRider(playerId, speed) {
+    const binding = __privateGet(this, _bindings).get(playerId);
+    if (!binding?.grounded) return;
+    binding.grounded = false;
+    binding.verticalVelocity = speed;
   }
   dispose() {
     __privateMethod(this, _MountObb_instances, releaseAll_fn).call(this);
@@ -8335,6 +8456,20 @@ var VANILLA_TREE_STEP_SOUND_EVENTS = [
     1,
     0.3,
     0.3
+  ],
+  [
+    "block.poplar_leaves.step",
+    1,
+    1,
+    0.3,
+    0.3
+  ],
+  [
+    "block.shelf_mushroom.step",
+    1,
+    1,
+    0.3,
+    0.3
   ]
 ];
 var VANILLA_TREE_STEP_SOUND_EVENT_INDICES = {
@@ -8398,7 +8533,15 @@ var VANILLA_TREE_STEP_SOUND_EVENT_INDICES = {
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 var VANILLA_TREE_JUMP_SOUND_EVENTS = [
   [
@@ -8477,6 +8620,20 @@ var VANILLA_TREE_JUMP_SOUND_EVENTS = [
     1,
     0.12,
     0.12
+  ],
+  [
+    "block.poplar_leaves.jump",
+    1,
+    1,
+    0.4,
+    0.4
+  ],
+  [
+    "block.shelf_mushroom.jump",
+    1,
+    1,
+    0.4,
+    0.4
   ]
 ];
 var VANILLA_TREE_JUMP_SOUND_EVENT_INDICES = {
@@ -8540,7 +8697,15 @@ var VANILLA_TREE_JUMP_SOUND_EVENT_INDICES = {
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 var VANILLA_TREE_LAND_SOUND_EVENTS = [
   [
@@ -8619,6 +8784,20 @@ var VANILLA_TREE_LAND_SOUND_EVENTS = [
     1,
     0.22,
     0.22
+  ],
+  [
+    "block.poplar_leaves.land",
+    1,
+    1,
+    0.4,
+    0.4
+  ],
+  [
+    "block.shelf_mushroom.land",
+    1,
+    1,
+    0.4,
+    0.4
   ]
 ];
 var VANILLA_TREE_LAND_SOUND_EVENT_INDICES = {
@@ -8682,7 +8861,15 @@ var VANILLA_TREE_LAND_SOUND_EVENT_INDICES = {
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 var VANILLA_TREE_FALL_SOUND_EVENTS = [
   [
@@ -8761,6 +8948,20 @@ var VANILLA_TREE_FALL_SOUND_EVENTS = [
     1,
     0.4,
     0.4
+  ],
+  [
+    "block.poplar_leaves.fall",
+    0.75,
+    0.75,
+    1,
+    1
+  ],
+  [
+    "block.shelf_mushroom.fall",
+    0.75,
+    0.75,
+    1,
+    1
   ]
 ];
 var VANILLA_TREE_FALL_SOUND_EVENT_INDICES = {
@@ -8824,7 +9025,15 @@ var VANILLA_TREE_FALL_SOUND_EVENT_INDICES = {
   "minecraft:stripped_pale_oak_wood": 1,
   "minecraft:stripped_spruce_log": 1,
   "minecraft:stripped_spruce_wood": 1,
-  "minecraft:vine": 10
+  "minecraft:vine": 10,
+  "minecraft:poplar_log": 1,
+  "minecraft:poplar_wood": 1,
+  "minecraft:stripped_poplar_log": 1,
+  "minecraft:stripped_poplar_wood": 1,
+  "minecraft:red_poplar_leaves": 11,
+  "minecraft:orange_poplar_leaves": 11,
+  "minecraft:yellow_poplar_leaves": 11,
+  "minecraft:shelf_mushroom": 12
 };
 
 // src/data/BlockSound.ts
@@ -9002,7 +9211,8 @@ function attachmentFamilyMask(words) {
   return mask;
 }
 function packAttachmentOriginY(originY, familyMask, poseReady) {
-  return originY + familyMask * TREE_FRAGMENT_ORIGIN_SIZE + (poseReady ? ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT : 0);
+  const upperFamilies = Math.floor(familyMask / 512);
+  return originY + familyMask % 512 * TREE_FRAGMENT_ORIGIN_SIZE + upperFamilies * ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT * 2 + (poseReady ? ATTACHMENT_FRAGMENT_INITIAL_POSE_READY_BIT : 0);
 }
 function packFragmentOrigin(localLocation) {
   const x = localLocation.x + TREE_FRAGMENT_ORIGIN_BIAS;
@@ -9146,9 +9356,9 @@ function exceedsWriteThreshold(value, previous, threshold) {
 // src/render/contraption/fragment/FragmentRenderer.ts
 var FRAGMENT_CARRIER_ENTITY_TYPE_ID = "treephysics:fragment_carrier";
 var FRAGMENT_CARRIER_CAPACITY = 511;
-var _carriers, _carrierByFragmentId, _assignments, _body2, _foliageTint, _fragments, _fragmentByEntityId, _onEntityAdded, _onEntityRemoved, _spawnEntity, _visualAnchor, _visualAnchorRevision, _lastOriginX, _lastOriginY, _lastOriginZ, _knownIntegrityFailure, _initialPoseDeferred, _poseReady, _sleepingAtLastSync, _visualRotation, _publishedVisualRotation, _FragmentRenderer_instances, setFragmentPoseReady_fn, setLiveFragmentPoseReady_fn, findCubeFragmentMerge_fn, mergeCubeFragments_fn, createFragments_fn, appendFragments_fn, availableCarrier_fn, createCarrier_fn, resetPoseState_fn, syncAuxiliaryRotation_fn, removeFragment_fn, removeEmptyCarrier_fn;
+var _carriers, _carrierByFragmentId, _assignments, _body2, _foliageTint, _fragments, _tags, _reserved, _fragmentByEntityId, _onEntityAdded, _onEntityRemoved, _spawnEntity, _visualAnchor, _visualAnchorRevision, _lastOriginX, _lastOriginY, _lastOriginZ, _knownIntegrityFailure, _initialPoseDeferred, _poseReady, _sleepingAtLastSync, _visualRotation, _publishedVisualRotation, _FragmentRenderer_instances, unchangedFragment_fn, transfer_fn, setFragmentPoseReady_fn, setLiveFragmentPoseReady_fn, updateLogModes_fn, findCubeFragmentMerge_fn, mergeCubeFragments_fn, createFragments_fn, appendFragments_fn, availableCarrier_fn, createCarrier_fn, resetPoseState_fn, syncAuxiliaryRotation_fn, removeFragment_fn, removeEmptyCarrier_fn;
 var FragmentRenderer = class {
-  constructor(body, fragments, spawnEntity, foliageTint, onEntityRemoved, visualAnchor, onEntityAdded) {
+  constructor(body, fragments, spawnEntity, foliageTint, onEntityRemoved, visualAnchor, onEntityAdded, tags = [], source) {
     __privateAdd(this, _FragmentRenderer_instances);
     __privateAdd(this, _carriers, []);
     __privateAdd(this, _carrierByFragmentId, /* @__PURE__ */ new Map());
@@ -9156,6 +9366,8 @@ var FragmentRenderer = class {
     __privateAdd(this, _body2);
     __privateAdd(this, _foliageTint);
     __privateAdd(this, _fragments, []);
+    __privateAdd(this, _tags);
+    __privateAdd(this, _reserved);
     __privateAdd(this, _fragmentByEntityId, /* @__PURE__ */ new Map());
     __privateAdd(this, _onEntityAdded);
     __privateAdd(this, _onEntityRemoved);
@@ -9176,6 +9388,8 @@ var FragmentRenderer = class {
       z: Number.NaN
     });
     this.supportsBlockAddition = true;
+    var _a;
+    __privateSet(this, _tags, tags);
     __privateSet(this, _body2, body);
     __privateSet(this, _foliageTint, foliageTint);
     __privateSet(this, _onEntityAdded, onEntityAdded);
@@ -9184,7 +9398,16 @@ var FragmentRenderer = class {
     __privateSet(this, _visualAnchor, { ...visualAnchor });
     __privateSet(this, _initialPoseDeferred, true);
     try {
-      __privateMethod(this, _FragmentRenderer_instances, createFragments_fn).call(this, fragments);
+      if (source && __privateGet(source, _poseReady) && !__privateGet(source, _knownIntegrityFailure) && vectorsEqual(__privateGet(source, _visualAnchor), visualAnchor)) {
+        for (const packed of fragments) {
+          const old = __privateMethod(_a = source, _FragmentRenderer_instances, unchangedFragment_fn).call(_a, packed, foliageTint);
+          if (old) (__privateGet(this, _reserved) ?? __privateSet(this, _reserved, /* @__PURE__ */ new Map())).set(packed, old);
+        }
+      }
+      if (__privateGet(this, _reserved)) {
+        __privateMethod(this, _FragmentRenderer_instances, createCarrier_fn).call(this, false);
+        __privateMethod(this, _FragmentRenderer_instances, createFragments_fn).call(this, fragments.filter((p) => !__privateGet(this, _reserved).has(p)));
+      } else __privateMethod(this, _FragmentRenderer_instances, createFragments_fn).call(this, fragments);
     } catch (error) {
       this.remove();
       throw error;
@@ -9193,11 +9416,34 @@ var FragmentRenderer = class {
   get initialPoseDeferred() {
     return __privateGet(this, _initialPoseDeferred);
   }
+  get hasPendingVisualRiders() {
+    return __privateGet(this, _carriers).some((c2) => !c2.dedicatedToPersistentRiders && c2.pendingRiderIds.size > 0);
+  }
   get visualRotation() {
     return __privateGet(this, _publishedVisualRotation);
   }
   get visualAnchorLocal() {
     return { ...__privateGet(this, _visualAnchor) };
+  }
+  get reservedEntityIds() {
+    return __privateGet(this, _reserved) ? Array.from(__privateGet(this, _reserved).values(), (f) => f.entity.id) : [];
+  }
+  commitSplit(source) {
+    const reserved = __privateGet(this, _reserved);
+    if (!reserved) return false;
+    __privateSet(this, _reserved, void 0);
+    for (const [packed, old] of reserved) {
+      try {
+        __privateMethod(this, _FragmentRenderer_instances, appendFragments_fn).call(this, [packed], source, old);
+      } catch {
+        try {
+          __privateMethod(this, _FragmentRenderer_instances, appendFragments_fn).call(this, [packed]);
+        } catch {
+          __privateSet(this, _knownIntegrityFailure, true);
+        }
+      }
+    }
+    return true;
   }
   get entityCount() {
     return __privateGet(this, _fragments).filter((fragment) => fragment.entity.isValid).length + __privateGet(this, _carriers).filter((carrier) => carrier.entity.isValid).length;
@@ -9252,6 +9498,23 @@ var FragmentRenderer = class {
     if (!__privateGet(this, _initialPoseDeferred)) return;
     __privateMethod(this, _FragmentRenderer_instances, setFragmentPoseReady_fn).call(this, true);
     __privateSet(this, _initialPoseDeferred, false);
+  }
+  setLogBlockVisualState(blockKey2, state) {
+    const live = __privateGet(this, _assignments).get(blockKey2);
+    if (!live) return false;
+    const { assignment, fragment } = live;
+    if (fragment.entityTypeId !== LOG_FRAGMENT_ENTITY_TYPE_ID && fragment.entityTypeId !== TALL_LOG_FRAGMENT_ENTITY_TYPE_ID) return false;
+    if (!fragment.entity.isValid) {
+      __privateSet(this, _knownIntegrityFailure, true);
+      return false;
+    }
+    const { word, shift } = assignment;
+    const next = fragment.words[word] & ~(7 << shift) | state << shift;
+    if (next === fragment.words[word]) return true;
+    fragment.entity.setProperty(`treephysics:s${word}`, next);
+    fragment.words[word] = next;
+    __privateMethod(this, _FragmentRenderer_instances, updateLogModes_fn).call(this, fragment);
+    return true;
   }
   /** Update one packed attachment slot without rebuilding its fragment. */
   setAttachmentBlockVisualState(blockKey2, state) {
@@ -9395,14 +9658,7 @@ var FragmentRenderer = class {
           );
         }
       } else if (fragment.entityTypeId !== CUBE_FRAGMENT_ENTITY_TYPE_ID && !isLeafFragmentEntityTypeId(fragment.entityTypeId)) {
-        const modes = logFragmentModes(fragment.words, fragment.allBark);
-        if (modes !== fragment.logModes) {
-          fragment.logModes = modes;
-          fragment.entity.setProperty(
-            "treephysics:modes",
-            encodeLogFragmentModes(modes, __privateGet(this, _poseReady))
-          );
-        }
+        __privateMethod(this, _FragmentRenderer_instances, updateLogModes_fn).call(this, fragment);
       }
     }
     for (const fragment of emptyFragments) __privateMethod(this, _FragmentRenderer_instances, removeFragment_fn).call(this, fragment);
@@ -9458,10 +9714,33 @@ var FragmentRenderer = class {
       }
     });
   }
-  /** Rebuilds anchor-relative visuals when an edit removes the current anchor. */
-  rebaseVisualAnchor(blocks) {
+  /** Preserve existing native mounts when the client compensates carrier
+   * motion. Preflight every packed offset before writing a single property. */
+  rebaseVisualAnchor(blocks, canCompensatePosition = false) {
     const nextAnchor = findContraptionVisualAnchor(blocks);
-    if (!nextAnchor || vectorsEqual(nextAnchor, __privateGet(this, _visualAnchor))) return;
+    if (!nextAnchor || vectorsEqual(nextAnchor, __privateGet(this, _visualAnchor))) return false;
+    if (canCompensatePosition && __privateGet(this, _poseReady)) {
+      let origins;
+      try {
+        origins = __privateGet(this, _fragments).map((fragment) => getPackedFragmentOriginFromAnchor(fragment.anchorLocalLocation, nextAnchor));
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+      if (origins) {
+        __privateSet(this, _visualAnchor, { ...nextAnchor });
+        for (let i = 0; i < __privateGet(this, _fragments).length; i++) {
+          const fragment = __privateGet(this, _fragments)[i];
+          const origin = origins[i];
+          fragment.originY = origin.y;
+          fragment.entity.setProperty("treephysics:origin_xz", origin.xz);
+          fragment.entity.setProperty(
+            "treephysics:origin_y",
+            fragment.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID ? packAttachmentOriginY(origin.y, fragment.attachmentFamilyMask, true) : origin.y
+          );
+        }
+        return true;
+      }
+    }
     const fragments = packFragments(blocks);
     if (!fragments) {
       throw new Error("A fragment contraption cannot change renderer during an in-place edit.");
@@ -9487,9 +9766,11 @@ var FragmentRenderer = class {
       this.sync(true);
       this.releaseInitialPose();
     });
+    return true;
   }
   remove() {
     var _a;
+    __privateSet(this, _reserved, void 0);
     for (const fragment of [...__privateGet(this, _fragments)]) __privateMethod(this, _FragmentRenderer_instances, removeFragment_fn).call(this, fragment);
     for (const carrier of __privateGet(this, _carriers)) {
       carrier.pendingRiderIds.clear();
@@ -9510,6 +9791,7 @@ var FragmentRenderer = class {
     if (!__privateGet(this, _body2).isValid) return 0;
     const sleeping = __privateGet(this, _body2).isSleeping === true;
     if (!force && sleeping && __privateGet(this, _sleepingAtLastSync)) return 0;
+    force || (force = sleeping);
     __privateSet(this, _sleepingAtLastSync, sleeping);
     const rotation = getContinuousVisualRotation(__privateGet(this, _body2), __privateGet(this, _visualRotation));
     __privateSet(this, _visualRotation, rotation);
@@ -9556,18 +9838,18 @@ var FragmentRenderer = class {
         writes++;
       }
     }
-    for (const fragment of __privateGet(this, _fragments)) {
-      const entity = fragment.entity;
-      if (!entity.isValid) {
-        __privateSet(this, _knownIntegrityFailure, true);
-        continue;
-      }
-      if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
-      if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
-      if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
-      if (pitchChanged || yawChanged || rollChanged) writes++;
-    }
     if (pitchChanged || yawChanged || rollChanged) {
+      for (const fragment of __privateGet(this, _fragments)) {
+        const entity = fragment.entity;
+        if (!entity.isValid) {
+          __privateSet(this, _knownIntegrityFailure, true);
+          continue;
+        }
+        if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
+        if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
+        if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
+        writes++;
+      }
       for (const carrier of __privateGet(this, _carriers)) {
         if (carrier.auxiliaryRiderIds.size === 0) continue;
         for (const rider of nativeRiders(carrier.entity)) {
@@ -9586,6 +9868,8 @@ _assignments = new WeakMap();
 _body2 = new WeakMap();
 _foliageTint = new WeakMap();
 _fragments = new WeakMap();
+_tags = new WeakMap();
+_reserved = new WeakMap();
 _fragmentByEntityId = new WeakMap();
 _onEntityAdded = new WeakMap();
 _onEntityRemoved = new WeakMap();
@@ -9602,6 +9886,66 @@ _sleepingAtLastSync = new WeakMap();
 _visualRotation = new WeakMap();
 _publishedVisualRotation = new WeakMap();
 _FragmentRenderer_instances = new WeakSet();
+unchangedFragment_fn = function(packed, tint) {
+  if (!packed.assignments.length || packed.entityTypeId === CUBE_FRAGMENT_ENTITY_TYPE_ID || packed.entityTypeId === ATTACHMENT_FRAGMENT_ENTITY_TYPE_ID) return void 0;
+  const old = __privateGet(this, _assignments).get(packed.assignments[0].blockKey)?.fragment;
+  if (!old || !old.entity.isValid || old.entityTypeId !== packed.entityTypeId || old.family !== packed.family || old.allBark !== packed.allBark || old.blockCount !== packed.blockCount || old.words.length !== packed.words.length || !vectorsEqual(old.anchorLocalLocation, packed.anchorLocalLocation) || old.words.some((word, i) => word !== packed.words[i])) return void 0;
+  const carrier = __privateGet(this, _carrierByFragmentId).get(old.entity.id);
+  if (!carrier?.entity.isValid || carrier.pendingRiderIds.has(old.entity.id)) return void 0;
+  if (isLeafFragmentEntityTypeId(old.entityTypeId) && packFragmentFoliageTint(packed, tint) !== packFragmentFoliageTint(packed, __privateGet(this, _foliageTint))) return void 0;
+  for (const slot of packed.assignments) {
+    const live = __privateGet(this, _assignments).get(slot.blockKey);
+    if (live?.fragment !== old || live.assignment.slot !== slot.slot) return void 0;
+  }
+  return old;
+};
+transfer_fn = function(fragment, packed, destination, tags) {
+  var _a;
+  const entity = fragment.entity, id = entity.id;
+  const carrier = __privateGet(this, _carrierByFragmentId).get(id);
+  const from = carrier?.entity.getComponent("minecraft:rideable");
+  const to = destination.entity.getComponent("minecraft:rideable");
+  if (!carrier || !from || !to || !entity.isValid || __privateGet(this, _fragmentByEntityId).get(id) !== fragment) {
+    throw new Error("Split source unavailable.");
+  }
+  const added = [], removed = [];
+  let ejected = false;
+  try {
+    for (const tag of tags) {
+      if (__privateGet(this, _tags).includes(tag)) continue;
+      if (!entity.addTag(tag)) throw new Error("Split tag unavailable.");
+      added.push(tag);
+    }
+    for (const tag of __privateGet(this, _tags)) {
+      if (tags.includes(tag)) continue;
+      if (!entity.removeTag(tag)) throw new Error("Could not release parent tag.");
+      removed.push(tag);
+    }
+    from.ejectRider(entity);
+    ejected = true;
+    if (!to.addRider(entity)) throw new Error("Could not transfer fragment.");
+  } catch (error) {
+    for (const tag of added) try {
+      entity.removeTag(tag);
+    } catch {
+    }
+    for (const tag of removed) try {
+      entity.addTag(tag);
+    } catch {
+    }
+    if (ejected) try {
+      from.addRider(entity);
+    } catch {
+    }
+    throw error;
+  }
+  for (const slot of packed.assignments) __privateGet(this, _assignments).delete(slot.blockKey);
+  __privateGet(this, _fragments).splice(__privateGet(this, _fragments).indexOf(fragment), 1);
+  __privateGet(this, _fragmentByEntityId).delete(id);
+  __privateGet(this, _carrierByFragmentId).delete(id);
+  carrier.fragmentIds.delete(id);
+  (_a = __privateGet(this, _onEntityRemoved)) == null ? void 0 : _a.call(this, id);
+};
 setFragmentPoseReady_fn = function(ready) {
   if (__privateGet(this, _poseReady) === ready) return;
   for (const fragment of __privateGet(this, _fragments)) {
@@ -9638,6 +9982,12 @@ setLiveFragmentPoseReady_fn = function(fragment, ready) {
       encodeLogFragmentModes(fragment.logModes, ready)
     );
   }
+};
+updateLogModes_fn = function(fragment) {
+  const modes = logFragmentModes(fragment.words, fragment.allBark);
+  if (modes === fragment.logModes) return;
+  fragment.entity.setProperty("treephysics:modes", encodeLogFragmentModes(modes, __privateGet(this, _poseReady)));
+  fragment.logModes = modes;
 };
 findCubeFragmentMerge_fn = function(block, blockKey2, reservedSlots) {
   for (const fragment of __privateGet(this, _fragments)) {
@@ -9698,8 +10048,8 @@ mergeCubeFragments_fn = function(merges) {
 createFragments_fn = function(fragments) {
   __privateMethod(this, _FragmentRenderer_instances, appendFragments_fn).call(this, fragments);
 };
-appendFragments_fn = function(fragments) {
-  var _a;
+appendFragments_fn = function(fragments, source, old) {
+  var _a, _b;
   const added = [];
   try {
     for (const packed of fragments) {
@@ -9711,24 +10061,21 @@ appendFragments_fn = function(fragments) {
       const isLeaf = isLeafFragmentEntityTypeId(packed.entityTypeId);
       const familyMask = isAttachment ? attachmentFamilyMask(packed.words) : 0;
       const modes = !isAttachment && !isLeaf && packed.entityTypeId !== CUBE_FRAGMENT_ENTITY_TYPE_ID ? logFragmentModes(packed.words, packed.allBark) : 0;
-      const entity = __privateGet(this, _spawnEntity).call(this, packed.entityTypeId, __privateGet(this, _body2).localPointToWorld(__privateGet(this, _visualAnchor)));
-      try {
-        initializeFragmentProperties(
-          entity,
-          packed,
-          __privateGet(this, _foliageTint),
-          origin,
-          familyMask,
-          modes
-        );
-        if (!rideable.addRider(entity)) {
-          throw new Error(
-            `Could not mount fragment visual ${entity.id} on carrier ${carrier.entity.id}.`
-          );
+      const entity = old?.entity ?? __privateGet(this, _spawnEntity).call(this, packed.entityTypeId, __privateGet(this, _body2).localPointToWorld(__privateGet(this, _visualAnchor)));
+      if (source && old) {
+        __privateMethod(_a = source, _FragmentRenderer_instances, transfer_fn).call(_a, old, packed, carrier, __privateGet(this, _tags));
+      } else {
+        try {
+          initializeFragmentProperties(entity, packed, __privateGet(this, _foliageTint), origin, familyMask, modes);
+          if (!rideable.addRider(entity)) {
+            throw new Error(
+              `Could not mount fragment visual ${entity.id} on carrier ${carrier.entity.id}.`
+            );
+          }
+        } catch (error) {
+          if (entity.isValid) entity.remove();
+          throw error;
         }
-      } catch (error) {
-        if (entity.isValid) entity.remove();
-        throw error;
       }
       const fragment = {
         allBark: packed.allBark,
@@ -9758,7 +10105,7 @@ appendFragments_fn = function(fragments) {
         },
         "visual"
       );
-      (_a = __privateGet(this, _onEntityAdded)) == null ? void 0 : _a.call(this, entity.id);
+      (_b = __privateGet(this, _onEntityAdded)) == null ? void 0 : _b.call(this, entity.id);
       for (const assignment of packed.assignments) {
         __privateGet(this, _assignments).set(assignment.blockKey, { assignment, fragment });
       }
@@ -9766,7 +10113,7 @@ appendFragments_fn = function(fragments) {
     return added;
   } catch (error) {
     for (const fragment of [...added].reverse()) __privateMethod(this, _FragmentRenderer_instances, removeFragment_fn).call(this, fragment);
-    for (const carrier of [...__privateGet(this, _carriers)]) __privateMethod(this, _FragmentRenderer_instances, removeEmptyCarrier_fn).call(this, carrier);
+    if (!old) for (const carrier of [...__privateGet(this, _carriers)]) __privateMethod(this, _FragmentRenderer_instances, removeEmptyCarrier_fn).call(this, carrier);
     throw error;
   }
 };
@@ -9977,6 +10324,9 @@ var BlockRenderer = class {
   get initialPoseDeferred() {
     return __privateGet(this, _initialPoseDeferred2) || __privateGet(this, _cubeFragments)?.initialPoseDeferred === true;
   }
+  get hasPendingVisualRiders() {
+    return __privateGet(this, _cubeFragments)?.hasPendingVisualRiders === true || __privateGet(this, _carriers2).some((c2) => !c2.dedicatedToPersistentRiders && c2.pendingRiderIds.size > 0);
+  }
   get supportsBlockAddition() {
     return __privateGet(this, _spawnEntity2) !== void 0;
   }
@@ -10066,6 +10416,13 @@ var BlockRenderer = class {
   setAttachmentBlockVisualState(blockKey2, _state) {
     return __privateGet(this, _assignments2).has(blockKey2);
   }
+  setLogBlockVisualState(blockKey2, _state, itemTypeId) {
+    const assignment = __privateGet(this, _assignments2).get(blockKey2);
+    if (!assignment?.entity.isValid) return false;
+    return assignment.entity.runCommand(
+      `replaceitem entity @s slot.weapon.${assignment.slot} 0 ${itemTypeId}`
+    ).successCount > 0;
+  }
   attachAuxiliaryRider(entity) {
     if (!entity.isValid) return false;
     const carrier = __privateGet(this, _carriers2).find((value) => !value.dedicatedToPersistentRiders && value.entity.isValid && value.auxiliaryRiderIds.size === 0 && value.riderIds.size + value.persistentRiderIds.size < BLOCK_CARRIER_CAPACITY);
@@ -10151,6 +10508,7 @@ var BlockRenderer = class {
     }
   }
   rebaseVisualAnchor(_blocks2) {
+    return false;
   }
   addBlocks(blocks) {
     if (!__privateGet(this, _spawnEntity2)) {
@@ -10198,6 +10556,7 @@ var BlockRenderer = class {
     if (!__privateGet(this, _body3).isValid) return writes;
     const sleeping = __privateGet(this, _body3).isSleeping === true;
     if (!force && sleeping && __privateGet(this, _sleepingAtLastSync2)) return writes;
+    force || (force = sleeping);
     __privateSet(this, _sleepingAtLastSync2, sleeping);
     const rotation = getContinuousVisualRotation(__privateGet(this, _body3), __privateGet(this, _visualRotation2));
     __privateSet(this, _visualRotation2, rotation);
@@ -10243,18 +10602,18 @@ var BlockRenderer = class {
         writes++;
       }
     }
-    for (const visual of __privateGet(this, _visualsByEntityId).values()) {
-      const entity = visual.entity;
-      if (!entity.isValid) {
-        __privateSet(this, _knownIntegrityFailure2, true);
-        continue;
-      }
-      if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
-      if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
-      if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
-      if (pitchChanged || yawChanged || rollChanged) writes++;
-    }
     if (pitchChanged || yawChanged || rollChanged) {
+      for (const visual of __privateGet(this, _visualsByEntityId).values()) {
+        const entity = visual.entity;
+        if (!entity.isValid) {
+          __privateSet(this, _knownIntegrityFailure2, true);
+          continue;
+        }
+        if (pitchChanged) entity.setProperty("treephysics:pitch", rotation.x);
+        if (yawChanged) entity.setProperty("treephysics:yaw", rotation.y);
+        if (rollChanged) entity.setProperty("treephysics:roll", rotation.z);
+        writes++;
+      }
       for (const carrier of __privateGet(this, _carriers2)) {
         if (carrier.auxiliaryRiderIds.size === 0) continue;
         for (const rider of nativeRiders(carrier.entity)) {
@@ -10376,7 +10735,7 @@ function createBlockRenderer(body, assignments, carriers, onEntityRemoved, visua
     initialCubeBlocks
   );
 }
-function tryCreateFragmentRenderer(body, blocks, spawnEntity, foliageTint, onEntityRemoved, visualAnchor = selectContraptionVisualAnchor(blocks), onEntityAdded) {
+function tryCreateFragmentRenderer(body, blocks, spawnEntity, foliageTint, onEntityRemoved, visualAnchor = selectContraptionVisualAnchor(blocks), onEntityAdded, tags, source) {
   const fragments = packFragments(blocks);
   if (!fragments) return void 0;
   return new FragmentRenderer(
@@ -10386,9 +10745,145 @@ function tryCreateFragmentRenderer(body, blocks, spawnEntity, foliageTint, onEnt
     foliageTint ?? DEFAULT_CONTRAPTION_FOLIAGE_TINT,
     onEntityRemoved,
     visualAnchor,
-    onEntityAdded
+    onEntityAdded,
+    tags,
+    source instanceof FragmentRenderer ? source : void 0
   );
 }
+
+// src/render/contraption/shared/PoseHistory.ts
+function rotate(v, q, sign) {
+  const x = 2 * (q.y * v.z - q.z * v.y);
+  const y = 2 * (q.z * v.x - q.x * v.z);
+  const z = 2 * (q.x * v.y - q.y * v.x);
+  return {
+    x: v.x + sign * q.w * x + q.y * z - q.z * y,
+    y: v.y + sign * q.w * y + q.z * x - q.x * z,
+    z: v.z + sign * q.w * z + q.x * y - q.y * x
+  };
+}
+function toLocal(frame, point) {
+  const o = frame.origin;
+  return rotate({ x: point.x - o.x, y: point.y - o.y, z: point.z - o.z }, frame.rotation, -1);
+}
+function toWorld(frame, point) {
+  const v = rotate(point, frame.rotation, 1);
+  return { x: v.x + frame.origin.x, y: v.y + frame.origin.y, z: v.z + frame.origin.z };
+}
+function identical(a2, b2) {
+  return a2.origin.x === b2.origin.x && a2.origin.y === b2.origin.y && a2.origin.z === b2.origin.z && a2.rotation.x === b2.rotation.x && a2.rotation.y === b2.rotation.y && a2.rotation.z === b2.rotation.z && a2.rotation.w === b2.rotation.w;
+}
+function number(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+var _stream, _frames, _serial, _retryAt, _published, _sleepTick, _settling, _radius, _lastAnchor, _lastSent, _bounds;
+var PoseHistory = class {
+  constructor(id) {
+    __privateAdd(this, _stream, 1 + Math.floor(Math.random() * 16777215));
+    __privateAdd(this, _frames, []);
+    __privateAdd(this, _serial, 0);
+    __privateAdd(this, _retryAt, 0);
+    __privateAdd(this, _published, false);
+    __privateAdd(this, _sleepTick);
+    __privateAdd(this, _settling, false);
+    __privateAdd(this, _radius, 0);
+    __privateAdd(this, _lastAnchor);
+    __privateAdd(this, _lastSent, -Infinity);
+    __privateAdd(this, _bounds);
+    this.tag = `tp_pose_${id}_${Math.floor(Math.random() * 1e8)}`;
+  }
+  get isSettling() {
+    return __privateGet(this, _settling);
+  }
+  get display() {
+    return __privateGet(this, _published) ? __privateGet(this, _frames)[0] : void 0;
+  }
+  get bounds() {
+    return __privateGet(this, _published) ? __privateGet(this, _bounds) : void 0;
+  }
+  inherit(source) {
+    __privateSet(this, _frames, __privateGet(source, _frames).slice());
+    __privateSet(this, _sleepTick, void 0);
+  }
+  includeCell(v) {
+    __privateSet(this, _radius, Math.max(__privateGet(this, _radius), Math.hypot(Math.abs(v.x) + 0.5, Math.abs(v.y) + 0.5, Math.abs(v.z) + 0.5)));
+  }
+  needsSample(tick, sleeping) {
+    if (!sleeping) {
+      __privateSet(this, _sleepTick, void 0);
+      __privateSet(this, _settling, false);
+      return true;
+    }
+    __privateGet(this, _sleepTick) ?? __privateSet(this, _sleepTick, tick);
+    __privateSet(this, _settling, tick - __privateGet(this, _sleepTick) < 2);
+    return tick - __privateGet(this, _sleepTick) <= 2;
+  }
+  sample(tick, origin, rotation) {
+    const frames = __privateGet(this, _frames);
+    const last = frames[2];
+    const previous = (last?.tick === tick ? frames[1] : last)?.rotation;
+    if (previous && previous.x * rotation.x + previous.y * rotation.y + previous.z * rotation.z + previous.w * rotation.w < 0) {
+      rotation = { x: -rotation.x, y: -rotation.y, z: -rotation.z, w: -rotation.w };
+    }
+    const frame = { tick, origin, rotation };
+    if (!last || tick - last.tick > 1) __privateSet(this, _frames, [frame, frame, frame]);
+    else if (tick === last.tick) frames[2] = frame;
+    else {
+      frames[0] = frames[1];
+      frames[1] = last;
+      frames[2] = frame;
+    }
+    if (__privateGet(this, _sleepTick) !== void 0 && !__privateGet(this, _settling)) {
+      __privateSet(this, _bounds, void 0);
+      return;
+    }
+    const a2 = __privateGet(this, _frames)[0].origin, b2 = __privateGet(this, _frames)[1].origin, c2 = __privateGet(this, _frames)[2].origin;
+    const r = __privateGet(this, _radius);
+    __privateSet(this, _bounds, {
+      min: { x: Math.min(a2.x, b2.x, c2.x) - r, y: Math.min(a2.y, b2.y, c2.y) - r, z: Math.min(a2.z, b2.z, c2.z) - r },
+      max: { x: Math.max(a2.x, b2.x, c2.x) + r, y: Math.max(a2.y, b2.y, c2.y) + r, z: Math.max(a2.z, b2.z, c2.z) + r }
+    });
+  }
+  publish(dimension, anchor, tick, force = false) {
+    if (!force && tick < __privateGet(this, _retryAt)) return;
+    const [a2, b2, c2] = __privateGet(this, _frames);
+    if (!force && __privateGet(this, _published) && __privateGet(this, _lastAnchor) && tick - __privateGet(this, _lastSent) < 20 && anchor.x === __privateGet(this, _lastAnchor).x && anchor.y === __privateGet(this, _lastAnchor).y && anchor.z === __privateGet(this, _lastAnchor).z && identical(a2, b2) && identical(b2, c2)) return;
+    __privateSet(this, _lastAnchor, anchor);
+    __privateSet(this, _lastSent, tick);
+    const serial = ++__privateWrapper(this, _serial)._;
+    const reference = __privateGet(this, _frames)[2].origin;
+    let input = `v.tp_stream=${__privateGet(this, _stream)};v.tp_serial=${serial};v.tp_tick=${tick % 1e6};`;
+    for (const axis of ["x", "y", "z"]) input += `v.tp_o${axis}=${Math.floor(reference[axis])};`;
+    for (let i = 0; i < 3; i++) {
+      const { rotation, origin } = __privateGet(this, _frames)[i];
+      const offset = rotate(anchor, rotation, 1);
+      for (const axis of ["x", "y", "z"]) {
+        input += `v.tp_${axis}${i}=${number(origin[axis] - Math.floor(reference[axis]) + offset[axis])};`;
+        input += `v.tp_q${axis}${i}=${number(rotation[axis])};`;
+      }
+      input += `v.tp_qw${i}=${number(rotation.w)};`;
+    }
+    const expression = `((v.tp_stream??0)!=${__privateGet(this, _stream)}||(v.tp_serial??0)<${serial})?{${input}};return !${Math.random()};`;
+    try {
+      const result = dimension.runCommand(`playanimation @e[tag=${this.tag}] animation.treephysics.molang_input none 0 "${expression}" tp_pose`);
+      __privateSet(this, _published, result.successCount > 0);
+    } catch {
+      __privateSet(this, _published, false);
+    }
+    __privateSet(this, _retryAt, __privateGet(this, _published) ? 0 : tick + 20);
+  }
+};
+_stream = new WeakMap();
+_frames = new WeakMap();
+_serial = new WeakMap();
+_retryAt = new WeakMap();
+_published = new WeakMap();
+_sleepTick = new WeakMap();
+_settling = new WeakMap();
+_radius = new WeakMap();
+_lastAnchor = new WeakMap();
+_lastSent = new WeakMap();
+_bounds = new WeakMap();
 
 // node_modules/cannon-es/dist/cannon-es.js
 var Mat3 = class _Mat3 {
@@ -17435,6 +17930,10 @@ var endShapeContactEvent = {
 
 // src/physics/simulation/AabbSAPBroadphase.ts
 var AabbSAPBroadphase = class extends SAPBroadphase {
+  constructor() {
+    super(...arguments);
+    this.nextMoving = new Int32Array(0);
+  }
   collisionPairs(world5, p1, p2) {
     if (!this.useBoundingBoxes) {
       super.collisionPairs(world5, p1, p2);
@@ -17446,10 +17945,23 @@ var AabbSAPBroadphase = class extends SAPBroadphase {
     }
     const axis = this.axisIndex === 0 ? "x" : this.axisIndex === 1 ? "y" : "z";
     const bodies = this.axisList;
+    const count = bodies.length;
+    if (this.nextMoving.length <= count) this.nextMoving = new Int32Array(count * 2 + 1);
+    const next = this.nextMoving;
+    next[count] = count;
+    let first = count;
+    for (let i = count - 1; i >= 0; i--) {
+      const body = bodies[i];
+      if (!(body.type & Body.STATIC) && body.sleepState !== Body.SLEEPING) first = i;
+      next[i] = first;
+    }
+    if (first === count) return;
     for (let i = 0; i < bodies.length; i++) {
       const a2 = bodies[i];
       const upper = a2.aabb.upperBound[axis];
-      for (let j = i + 1; j < bodies.length; j++) {
+      const skip = next[i] !== i;
+      if (next[i] === count) break;
+      for (let j = skip ? next[i] : i + 1; j < count; j = skip ? next[j + 1] : j + 1) {
         const b2 = bodies[j];
         if (b2.aabb.lowerBound[axis] > upper) break;
         if (this.needBroadphaseCollision(a2, b2)) this.intersectionTest(a2, b2, p1, p2);
@@ -17460,40 +17972,75 @@ var AabbSAPBroadphase = class extends SAPBroadphase {
 
 // src/physics/simulation/BoxNarrowphase.ts
 var AXES3 = [new Vec3(1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, 0, 1)];
-var _inverseA, _inverseB, _originA, _originB, _localAxis, _axesA, _axesB, _cross, _separatingAxis, _contactOffset, _transforms, _fallbackA, _fallbackB, _generation;
+var MAX_FACE_ALLOWANCE = 1 / 32;
+var SWEEP_TRAVEL_SQ = 0.8 ** 2;
+function needsImpactCheck(body, thresholdSq) {
+  return body.type === Body.DYNAMIC && body.sleepState !== Body.SLEEPING && body.collisionResponse && !body.isTrigger && body.velocity.lengthSquared() + body.angularVelocity.lengthSquared() * body.boundingRadius ** 2 > thresholdSq;
+}
+function faceSpread(axes, half, normal) {
+  const x = Math.abs(axes[0].dot(normal));
+  const y = Math.abs(axes[1].dot(normal));
+  const z = Math.abs(axes[2].dot(normal));
+  if (x >= y && x >= z) return 2 * (y * half.y + z * half.z);
+  if (y >= z) return 2 * (x * half.x + z * half.z);
+  return 2 * (x * half.x + y * half.y);
+}
+function projectedRadius(axes, half, normal) {
+  return Math.abs(axes[0].dot(normal) * half.x) + Math.abs(axes[1].dot(normal) * half.y) + Math.abs(axes[2].dot(normal) * half.z);
+}
 var BoxNarrowphase = class extends Narrowphase {
-  constructor() {
-    super(...arguments);
-    __privateAdd(this, _inverseA, new Quaternion());
-    __privateAdd(this, _inverseB, new Quaternion());
-    __privateAdd(this, _originA, new Vec3());
-    __privateAdd(this, _originB, new Vec3());
-    __privateAdd(this, _localAxis, new Vec3());
-    __privateAdd(this, _axesA, AXES3.map(() => new Vec3()));
-    __privateAdd(this, _axesB, AXES3.map(() => new Vec3()));
-    __privateAdd(this, _cross, new Vec3());
-    __privateAdd(this, _separatingAxis, new Vec3());
-    __privateAdd(this, _contactOffset, new Vec3());
-    __privateAdd(this, _transforms, /* @__PURE__ */ new WeakMap());
-    __privateAdd(this, _fallbackA, []);
-    __privateAdd(this, _fallbackB, []);
-    __privateAdd(this, _generation, 0);
+  // Zero keeps the standalone narrowphase equivalent to Cannon.
+  constructor(world5, contactSlop = 0) {
+    super(world5);
+    this.contactSlop = contactSlop;
+    // TypeScript private fields keep hot SAT accesses direct on the ES2020
+    // pack target. Native #fields would emit WeakMap lookups for every axis.
+    this.polygonA = Array.from({ length: 8 }, () => new Vec3());
+    this.polygonB = Array.from({ length: 8 }, () => new Vec3());
+    this.plane = new Vec3();
+    this.planeOffset = 0;
+    this.inverseA = new Quaternion();
+    this.inverseB = new Quaternion();
+    this.originA = new Vec3();
+    this.originB = new Vec3();
+    this.localAxis = new Vec3();
+    this.axesA = AXES3.map(() => new Vec3());
+    this.axesB = AXES3.map(() => new Vec3());
+    this.cross = new Vec3();
+    this.separatingAxis = new Vec3();
+    this.contactOffset = new Vec3();
+    this.transforms = /* @__PURE__ */ new WeakMap();
+    this.fallbackA = [];
+    this.fallbackB = [];
+    this.pairsA = [];
+    this.pairsB = [];
+    this.previousAxis = new Vec3();
+    this.shapeAxis = new Vec3();
+    this.relativeTravel = new Vec3();
+    this.sweep = new Vec3();
+    this.sweepOffset = new Vec3();
+    this.enter = 0;
+    this.exit = 1;
+    this.entrySpeed = 0;
+    this.exitSpeed = 0;
+    this.penetration = 0;
+    this.generation = 0;
   }
   getContacts(p1, p2, world5, result, oldcontacts, frictionResult, frictionPool) {
     this.contactPointPool = oldcontacts;
     this.frictionEquationPool = frictionPool;
     this.result = result;
     this.frictionResult = frictionResult;
-    __privateWrapper(this, _generation)._++;
+    this.generation++;
     for (let k = 0; k < p1.length; k++) {
       const bi = p1[k];
       const bj = p2[k];
       if (bi.shapes.length === 1 && bj.shapes.length === 1) {
-        __privateGet(this, _fallbackA)[0] = bi;
-        __privateGet(this, _fallbackB)[0] = bj;
+        this.fallbackA[0] = bi;
+        this.fallbackB[0] = bj;
         super.getContacts(
-          __privateGet(this, _fallbackA),
-          __privateGet(this, _fallbackB),
+          this.fallbackA,
+          this.fallbackB,
           world5,
           result,
           oldcontacts,
@@ -17505,11 +18052,11 @@ var BoxNarrowphase = class extends Narrowphase {
       const boxesA = this.getBoxTransforms(bi);
       const boxesB = this.getBoxTransforms(bj);
       if (!boxesA || !boxesB) {
-        __privateGet(this, _fallbackA)[0] = bi;
-        __privateGet(this, _fallbackB)[0] = bj;
+        this.fallbackA[0] = bi;
+        this.fallbackB[0] = bj;
         super.getContacts(
-          __privateGet(this, _fallbackA),
-          __privateGet(this, _fallbackB),
+          this.fallbackA,
+          this.fallbackB,
           world5,
           result,
           oldcontacts,
@@ -17552,14 +18099,216 @@ var BoxNarrowphase = class extends Narrowphase {
       }
     }
   }
-  getBoxTransforms(body) {
-    let entry = __privateGet(this, _transforms).get(body);
-    if (entry?.generation === __privateGet(this, _generation)) return entry.boxes;
-    if (!entry) {
-      entry = { generation: __privateGet(this, _generation) };
-      __privateGet(this, _transforms).set(body, entry);
+  // Restored sleepers never pass through getContacts. Test solid boxes only,
+  // without publishing synthetic collision events or disturbing the pools.
+  hasRestoredContact(a2, b2) {
+    if (!a2.collisionResponse || !b2.collisionResponse || a2.isTrigger || b2.isTrigger || !(a2.collisionFilterMask & b2.collisionFilterGroup) || !(b2.collisionFilterMask & a2.collisionFilterGroup)) return false;
+    if (a2.aabbNeedsUpdate) a2.updateAABB();
+    if (b2.aabbNeedsUpdate) b2.updateAABB();
+    if (!a2.aabb.overlaps(b2.aabb)) return false;
+    this.generation++;
+    const left = this.getBoxTransforms(a2), right = this.getBoxTransforms(b2);
+    if (!left || !right) return false;
+    for (const x of left) {
+      if (!x.shape.collisionResponse) continue;
+      for (const y of right) {
+        if (!y.shape.collisionResponse || !(x.shape.collisionFilterMask & y.shape.collisionFilterGroup) || !(y.shape.collisionFilterMask & x.shape.collisionFilterGroup) || x.lower.x > y.upper.x || x.upper.x < y.lower.x || x.lower.y > y.upper.y || x.upper.y < y.lower.y || x.lower.z > y.upper.z || x.upper.z < y.lower.z) continue;
+        if (this.findBoxSeparatingAxis(x.shape, y.shape, x.position, y.position, x.quaternion, y.quaternion)) return true;
+      }
     }
-    entry.generation = __privateGet(this, _generation);
+    return false;
+  }
+  /**
+   * Cannon solves at the start of a step. Limit the new overlap at the end
+   * before publishing the pose. Keep velocities and a small contact patch
+   * for the next real solve, including its impact events and restitution.
+   */
+  limitImpactPenetration() {
+    const limit = 2 * this.contactSlop;
+    const world5 = this.world;
+    if (!limit || world5.bodies.length < 2) return;
+    const thresholdSq = (limit / world5.dt) ** 2;
+    let active = false;
+    this.generation++;
+    for (const body of world5.bodies) {
+      if (needsImpactCheck(body, thresholdSq)) {
+        active = true;
+        if (body.position.distanceSquared(body.previousPosition) >= SWEEP_TRAVEL_SQ) {
+          this.sweepFastBody(body);
+        }
+      }
+    }
+    if (!active) return;
+    const pa = this.pairsA, pb = this.pairsB;
+    world5.broadphase.collisionPairs(world5, pa, pb);
+    world5.broadphase.dirty = true;
+    this.generation++;
+    for (let k = 0; k < pa.length; k++) {
+      const a2 = pa[k], b2 = pb[k];
+      if (!a2.collisionResponse || !b2.collisionResponse || a2.isTrigger || b2.isTrigger || !needsImpactCheck(a2, thresholdSq) && !needsImpactCheck(b2, thresholdSq)) continue;
+      const boxesA = this.getBoxTransforms(a2), boxesB = this.getBoxTransforms(b2);
+      if (!boxesA || !boxesB) continue;
+      for (let i = 0; i < boxesA.length; i++) {
+        const left = boxesA[i];
+        if (!left.shape.collisionResponse) continue;
+        for (let j = 0; j < boxesB.length; j++) {
+          const right = boxesB[j];
+          if (!right.shape.collisionResponse || !(left.shape.collisionFilterMask & right.shape.collisionFilterGroup) || !(right.shape.collisionFilterMask & left.shape.collisionFilterGroup) || left.lower.x + limit > right.upper.x || right.lower.x + limit > left.upper.x || left.lower.y + limit > right.upper.y || right.lower.y + limit > left.upper.y || left.lower.z + limit > right.upper.z || right.lower.z + limit > left.upper.z) continue;
+          if (!this.findBoxSeparatingAxis(
+            left.shape,
+            right.shape,
+            left.position,
+            right.position,
+            left.quaternion,
+            right.quaternion
+          ) || this.penetration <= limit) continue;
+          const normal = this.separatingAxis;
+          let intoA = this.inwardTravel(a2, i, left, normal, 1);
+          let intoB = this.inwardTravel(b2, j, right, normal, -1);
+          if (intoA + intoB < this.penetration - limit && this.findEntryFace(a2, i, left, b2, j, right, limit)) {
+            intoA = this.inwardTravel(a2, i, left, normal, 1);
+            intoB = this.inwardTravel(b2, j, right, normal, -1);
+          }
+          const closing = intoA + intoB;
+          if (closing <= 0) continue;
+          const allowance = Math.min(
+            MAX_FACE_ALLOWANCE,
+            faceSpread(this.axesA, left.shape.halfExtents, normal) + faceSpread(this.axesB, right.shape.halfExtents, normal)
+          );
+          const excess = this.penetration - limit - allowance;
+          if (excess <= 0) continue;
+          const fraction = Math.min(closing, excess) / (Math.max(0, intoA) + Math.max(0, intoB));
+          if (intoA > 0) this.translate(a2, boxesA, normal, fraction * intoA);
+          if (intoB > 0) this.translate(b2, boxesB, normal, -fraction * intoB);
+        }
+      }
+    }
+    pa.length = pb.length = 0;
+  }
+  // Swept SAT against stationary boxes. Test the full path before the end
+  // pose SAP: a body that already passed through has no overlapping end AABB.
+  // Use the end orientation and leave fast spins to the regular impact pass.
+  sweepFastBody(body) {
+    if (body.angularVelocity.lengthSquared() * this.world.dt ** 2 > 0.04) return;
+    const boxes = this.getBoxTransforms(body);
+    if (!boxes) return;
+    const travel = this.sweep;
+    body.position.vsub(body.previousPosition, travel);
+    const dx = Math.max(0, travel.x), dy = Math.max(0, travel.y), dz = Math.max(0, travel.z);
+    const ux = Math.max(0, -travel.x), uy = Math.max(0, -travel.y), uz = Math.max(0, -travel.z);
+    if (body.aabbNeedsUpdate) body.updateAABB();
+    const { lowerBound: min, upperBound: max } = body.aabb;
+    let fraction = 1;
+    for (const other of this.world.bodies) {
+      if (other.type !== Body.STATIC && other.sleepState !== Body.SLEEPING || other === body || other.isTrigger || !other.collisionResponse || !this.world.broadphase.needBroadphaseCollision(body, other)) continue;
+      if (other.aabbNeedsUpdate) other.updateAABB();
+      const { lowerBound: lo, upperBound: hi } = other.aabb;
+      if (min.x - dx > hi.x || max.x + ux < lo.x || min.y - dy > hi.y || max.y + uy < lo.y || min.z - dz > hi.z || max.z + uz < lo.z) continue;
+      const targets = this.getBoxTransforms(other);
+      if (!targets) continue;
+      for (const a2 of boxes) {
+        if (!a2.shape.collisionResponse) continue;
+        for (const b2 of targets) {
+          if (!b2.shape.collisionResponse || !(a2.shape.collisionFilterMask & b2.shape.collisionFilterGroup) || !(b2.shape.collisionFilterMask & a2.shape.collisionFilterGroup) || a2.lower.x - dx > b2.upper.x || a2.upper.x + ux < b2.lower.x || a2.lower.y - dy > b2.upper.y || a2.upper.y + uy < b2.lower.y || a2.lower.z - dz > b2.upper.z || a2.upper.z + uz < b2.lower.z) continue;
+          fraction = Math.min(fraction, this.sweepFraction(a2, b2));
+        }
+      }
+    }
+    if (fraction < 1) {
+      this.translate(body, boxes, travel, fraction - 1);
+      this.world.broadphase.dirty = true;
+    }
+  }
+  sweepFraction(a2, b2) {
+    const axes = this.axesA, other = this.axesB;
+    for (let i = 0; i < 3; i++) {
+      a2.quaternion.vmult(AXES3[i], axes[i]);
+      b2.quaternion.vmult(AXES3[i], other[i]);
+    }
+    a2.position.vsub(b2.position, this.sweepOffset);
+    this.sweepOffset.vsub(this.sweep, this.sweepOffset);
+    this.enter = 0;
+    this.exit = Infinity;
+    this.entrySpeed = 0;
+    for (let i = 0; i < 3; i++) {
+      if (!this.sweepAxis(a2, b2, axes[i]) || !this.sweepAxis(a2, b2, other[i])) return 1;
+    }
+    for (const u of axes) for (const v of other) {
+      u.cross(v, this.cross);
+      if (this.cross.normalize() > 1e-7 && !this.sweepAxis(a2, b2, this.cross)) return 1;
+    }
+    if (this.enter <= 0 || this.exit <= this.enter + 1e-7 || (this.exit - 1) * this.exitSpeed > 2 * this.contactSlop) return 1;
+    return this.enter + Math.min((this.exit - this.enter) / 2, this.contactSlop / this.entrySpeed);
+  }
+  sweepAxis(a2, b2, axis) {
+    const radius = projectedRadius(this.axesA, a2.shape.halfExtents, axis) + projectedRadius(this.axesB, b2.shape.halfExtents, axis);
+    const d = axis.dot(this.sweepOffset), speed = axis.dot(this.sweep);
+    if (Math.abs(speed) < 1e-9) return Math.abs(d) < radius - 1e-8;
+    const t1 = (-radius - d) / speed, t2 = (radius - d) / speed;
+    const enter = Math.min(t1, t2);
+    if (enter > this.enter) {
+      this.enter = enter;
+      this.entrySpeed = Math.abs(speed);
+    }
+    const exit = Math.max(t1, t2);
+    if (exit < this.exit) {
+      this.exit = exit;
+      this.exitSpeed = Math.abs(speed);
+    }
+    return this.enter < this.exit && this.enter < 1;
+  }
+  // At a floor seam the shallowest overlap can point sideways. If that axis
+  // was already overlapping, look for the last face crossed this substep.
+  findEntryFace(a2, i, left, b2, j, right, limit) {
+    const travel = this.relativeTravel;
+    a2.previousPosition.vsub(a2.position, travel);
+    b2.position.vsub(b2.previousPosition, this.cross);
+    travel.vadd(this.cross, travel);
+    const minimum = this.penetration - limit;
+    if (travel.lengthSquared() < minimum * minimum) return false;
+    let firstFromEnd = Infinity;
+    for (let k = 0; k < 6; k++) {
+      const axis = k < 3 ? this.axesA[k] : this.axesB[k - 3];
+      const speed = travel.dot(axis);
+      if (Math.abs(speed) < minimum) continue;
+      const normal = axis.scale(speed > 0 ? 1 : -1, this.cross);
+      const depth = projectedRadius(this.axesA, left.shape.halfExtents, normal) + projectedRadius(this.axesB, right.shape.halfExtents, normal) + right.position.dot(normal) - left.position.dot(normal);
+      const closing = this.inwardTravel(a2, i, left, normal, 1) + this.inwardTravel(b2, j, right, normal, -1);
+      if (closing <= 0 || depth > closing + limit || depth / closing >= firstFromEnd) continue;
+      firstFromEnd = depth / closing;
+      this.separatingAxis.copy(normal);
+      this.penetration = depth;
+    }
+    return firstFromEnd < Infinity;
+  }
+  inwardTravel(body, index, box2, normal, side2) {
+    if (body.type !== Body.DYNAMIC || body.sleepState === Body.SLEEPING) return 0;
+    const h = box2.shape.halfExtents;
+    const axis = this.shapeAxis;
+    body.previousQuaternion.conjugate(this.inverseA).vmult(normal, this.previousAxis);
+    body.shapeOrientations[index].conjugate(this.inverseA).vmult(this.previousAxis, axis);
+    const previous = side2 * (body.previousPosition.dot(normal) + body.shapeOffsets[index].dot(this.previousAxis)) - Math.abs(axis.x * h.x) - Math.abs(axis.y * h.y) - Math.abs(axis.z * h.z);
+    box2.quaternion.conjugate(this.inverseA).vmult(normal, axis);
+    const current = side2 * box2.position.dot(normal) - Math.abs(axis.x * h.x) - Math.abs(axis.y * h.y) - Math.abs(axis.z * h.z);
+    return previous - current;
+  }
+  translate(body, boxes, axis, amount) {
+    body.position.addScaledVector(amount, axis, body.position);
+    body.aabbNeedsUpdate = true;
+    for (const box2 of boxes) {
+      box2.position.addScaledVector(amount, axis, box2.position);
+      box2.lower.addScaledVector(amount, axis, box2.lower);
+      box2.upper.addScaledVector(amount, axis, box2.upper);
+    }
+  }
+  getBoxTransforms(body) {
+    let entry = this.transforms.get(body);
+    if (entry?.generation === this.generation) return entry.boxes;
+    if (!entry) {
+      entry = { generation: this.generation };
+      this.transforms.set(body, entry);
+    }
+    entry.generation = this.generation;
     if (body.shapes.some((shape) => !(shape instanceof Box))) {
       entry.boxes = void 0;
       return void 0;
@@ -17582,7 +18331,7 @@ var BoxNarrowphase = class extends Narrowphase {
       body.quaternion.mult(body.shapeOrientations[i], quaternion);
       body.quaternion.vmult(body.shapeOffsets[i], position);
       position.vadd(body.position, position);
-      const axes = __privateGet(this, _axesA);
+      const axes = this.axesA;
       for (let axis = 0; axis < 3; axis++) quaternion.vmult(AXES3[axis], axes[axis]);
       const h = shape.halfExtents;
       const x = Math.abs(axes[0].x * h.x) + Math.abs(axes[1].x * h.y) + Math.abs(axes[2].x * h.z);
@@ -17594,6 +18343,56 @@ var BoxNarrowphase = class extends Narrowphase {
     }
     return boxes;
   }
+  // Cannon 0.20 box faces are ordered -Z,+Z,-Y,+Y,-X,+X. Adjacent faces
+  // are exactly the four outside the reference face's pair. Keep their
+  // original order (including ties) since it determines solver ordering.
+  clipBoxes(a2, b2, pa, pb, qa, qb) {
+    var _a, _b;
+    const ha = a2.convexPolyhedronRepresentation, hb = b2.convexPolyhedronRepresentation;
+    const axis = this.separatingAxis, normal = this.plane;
+    let min = Infinity, max = -Infinity, faceA = 0, faceB = 0;
+    for (let i = 0; i < 6; i++) {
+      const da = qa.vmult(ha.faceNormals[i], normal).dot(axis);
+      const db = qb.vmult(hb.faceNormals[i], normal).dot(axis);
+      if (da < min) {
+        min = da;
+        faceA = i;
+      }
+      if (db > max) {
+        max = db;
+        faceB = i;
+      }
+    }
+    let input = this.polygonA, output = this.polygonB, size = 4;
+    for (let i = 0; i < size; i++) {
+      const p = input[i];
+      qb.vmult(hb.vertices[hb.faces[faceB][i]], p);
+      p.vadd(pb, p);
+    }
+    for (let face = 0; face < 6; face++) {
+      if (face >> 1 === faceA >> 1) continue;
+      qa.vmult(ha.faceNormals[face], normal);
+      const offset = ha.getPlaneConstantOfFace(face) - normal.dot(pa);
+      let previous = input[size - 1], d0 = previous.dot(normal) + offset, written = 0;
+      for (let i = 0; i < size; i++) {
+        const p = input[i], d1 = p.dot(normal) + offset;
+        if (d0 < 0 !== d1 < 0) {
+          previous.lerp(p, d0 / (d0 - d1), output[_a = written++] ?? (output[_a] = new Vec3()));
+        }
+        if (d1 < 0) (output[_b = written++] ?? (output[_b] = new Vec3())).copy(p);
+        previous = p;
+        d0 = d1;
+      }
+      if (!written) return 0;
+      size = written;
+      const swap = input;
+      input = output;
+      output = swap;
+    }
+    qa.vmult(ha.faceNormals[faceA], normal);
+    this.planeOffset = ha.getPlaneConstantOfFace(faceA) - normal.dot(pa);
+    return size;
+  }
   boxBox(si, sj, xi, xj, qi, qj, bi, bj, _rsi, _rsj, justTest) {
     const hullA = si.convexPolyhedronRepresentation;
     const hullB = sj.convexPolyhedronRepresentation;
@@ -17603,18 +18402,24 @@ var BoxNarrowphase = class extends Narrowphase {
     hullB.collisionResponse = sj.collisionResponse;
     if (xi.distanceTo(xj) > hullA.boundingSphereRadius + hullB.boundingSphereRadius) return;
     if (!this.findBoxSeparatingAxis(si, sj, xi, xj, qi, qj)) return;
-    const contacts = [];
-    const axis = __privateGet(this, _separatingAxis);
-    hullA.clipAgainstHull(xi, qi, hullB, xj, qj, axis, -100, 100, contacts);
+    const axis = this.separatingAxis;
+    const size = this.clipBoxes(si, sj, xi, xj, qi, qj);
     let count = 0;
-    for (const contact of contacts) {
+    for (let i = 0; i < size; i++) {
+      const point = this.polygonA[i];
+      const distance = Math.max(-100, this.plane.dot(point) + this.planeOffset);
+      if (distance > 1e-6) continue;
       if (justTest) return true;
       const equation = this.createContactEquation(bi, bj, hullA, hullB, si, sj);
       axis.negate(equation.ni);
-      contact.normal.negate(__privateGet(this, _contactOffset));
-      __privateGet(this, _contactOffset).scale(contact.depth, __privateGet(this, _contactOffset));
-      contact.point.vadd(__privateGet(this, _contactOffset), equation.ri);
-      equation.rj.copy(contact.point);
+      if (this.contactSlop && equation.enabled && !equation.restitution) {
+        const depth = -distance * this.plane.dot(equation.ni);
+        equation.a *= depth > this.contactSlop ? 1 - this.contactSlop / depth : 0;
+        equation.b = 1;
+      }
+      this.plane.scale(-distance, this.contactOffset);
+      point.vadd(this.contactOffset, equation.ri);
+      equation.rj.copy(point);
       equation.ri.vsub(xi, equation.ri);
       equation.rj.vsub(xj, equation.rj);
       equation.ri.vadd(xi, equation.ri);
@@ -17628,15 +18433,15 @@ var BoxNarrowphase = class extends Narrowphase {
     if (this.enableFrictionReduction && count) this.createFrictionFromAverage(count);
   }
   findBoxSeparatingAxis(a2, b2, pa, pb, qa, qb) {
-    qa.conjugate(__privateGet(this, _inverseA));
-    qb.conjugate(__privateGet(this, _inverseB));
-    pa.negate(__privateGet(this, _originA));
-    pb.negate(__privateGet(this, _originB));
-    __privateGet(this, _inverseA).vmult(__privateGet(this, _originA), __privateGet(this, _originA));
-    __privateGet(this, _inverseB).vmult(__privateGet(this, _originB), __privateGet(this, _originB));
+    qa.conjugate(this.inverseA);
+    qb.conjugate(this.inverseB);
+    pa.negate(this.originA);
+    pb.negate(this.originB);
+    this.inverseA.vmult(this.originA, this.originA);
+    this.inverseB.vmult(this.originB, this.originB);
     for (let i = 0; i < 3; i++) {
-      qa.vmult(AXES3[i], __privateGet(this, _axesA)[i]);
-      qb.vmult(AXES3[i], __privateGet(this, _axesB)[i]);
+      qa.vmult(AXES3[i], this.axesA[i]);
+      qb.vmult(AXES3[i], this.axesB[i]);
     }
     let minimum = Number.MAX_VALUE;
     const test = (axis) => {
@@ -17644,33 +18449,34 @@ var BoxNarrowphase = class extends Narrowphase {
       if (depth === false) return false;
       if (depth < minimum) {
         minimum = depth;
-        __privateGet(this, _separatingAxis).copy(axis);
+        this.separatingAxis.copy(axis);
       }
       return true;
     };
-    for (let i = 2; i >= 0; i--) if (!test(__privateGet(this, _axesA)[i])) return false;
-    for (let i = 2; i >= 0; i--) if (!test(__privateGet(this, _axesB)[i])) return false;
+    for (let i = 2; i >= 0; i--) if (!test(this.axesA[i])) return false;
+    for (let i = 2; i >= 0; i--) if (!test(this.axesB[i])) return false;
     for (let i = 0; i < 3; i++) {
       for (let j = 0; j < 3; j++) {
-        __privateGet(this, _axesA)[i].cross(__privateGet(this, _axesB)[j], __privateGet(this, _cross));
-        if (i === 0 !== (j === 0)) __privateGet(this, _cross).negate(__privateGet(this, _cross));
-        if (__privateGet(this, _cross).almostZero()) continue;
-        __privateGet(this, _cross).normalize();
-        if (!test(__privateGet(this, _cross))) return false;
+        this.axesA[i].cross(this.axesB[j], this.cross);
+        if (i === 0 !== (j === 0)) this.cross.negate(this.cross);
+        if (this.cross.almostZero()) continue;
+        this.cross.normalize();
+        if (!test(this.cross)) return false;
       }
     }
-    pb.vsub(pa, __privateGet(this, _cross));
-    if (__privateGet(this, _cross).dot(__privateGet(this, _separatingAxis)) > 0) __privateGet(this, _separatingAxis).negate(__privateGet(this, _separatingAxis));
+    pb.vsub(pa, this.cross);
+    if (this.cross.dot(this.separatingAxis) > 0) this.separatingAxis.negate(this.separatingAxis);
+    this.penetration = minimum;
     return true;
   }
   boxOverlap(axis, a2, b2) {
-    const local = __privateGet(this, _localAxis);
-    __privateGet(this, _inverseA).vmult(axis, local);
+    const local = this.localAxis;
+    this.inverseA.vmult(axis, local);
     const radiusA = Math.abs(a2.x * local.x) + Math.abs(a2.y * local.y) + Math.abs(a2.z * local.z);
-    const originA = __privateGet(this, _originA).dot(local);
-    __privateGet(this, _inverseB).vmult(axis, local);
+    const originA = this.originA.dot(local);
+    this.inverseB.vmult(axis, local);
     const radiusB = Math.abs(b2.x * local.x) + Math.abs(b2.y * local.y) + Math.abs(b2.z * local.z);
-    const originB = __privateGet(this, _originB).dot(local);
+    const originB = this.originB.dot(local);
     const maxA = radiusA - originA;
     const minA = -radiusA - originA;
     const maxB = radiusB - originB;
@@ -17679,20 +18485,492 @@ var BoxNarrowphase = class extends Narrowphase {
     return Math.min(maxA - minB, maxB - minA);
   }
 };
-_inverseA = new WeakMap();
-_inverseB = new WeakMap();
-_originA = new WeakMap();
-_originB = new WeakMap();
-_localAxis = new WeakMap();
-_axesA = new WeakMap();
-_axesB = new WeakMap();
-_cross = new WeakMap();
-_separatingAxis = new WeakMap();
-_contactOffset = new WeakMap();
-_transforms = new WeakMap();
-_fallbackA = new WeakMap();
-_fallbackB = new WeakMap();
-_generation = new WeakMap();
+
+// src/physics/simulation/ContactSolver.ts
+var Row = class {
+  constructor() {
+    this.angularA = new Vec3();
+    this.angularB = new Vec3();
+    this.rhs = 0;
+    this.inverse = 0;
+    this.impulse = 0;
+    this.patchInverse = 0;
+  }
+  prepare(eq, dt) {
+    this.rhs = eq.computeB(dt);
+    const a2 = eq.jacobianElementA.rotational, b2 = eq.jacobianElementB.rotational;
+    eq.bi.invInertiaWorldSolve.vmult(a2, this.angularA);
+    eq.bj.invInertiaWorldSolve.vmult(b2, this.angularB);
+    this.inverse = 1 / (eq.bi.invMassSolve + eq.bj.invMassSolve + a2.dot(this.angularA) + b2.dot(this.angularB) + eq.eps);
+    this.impulse = 0;
+  }
+  apply(eq, delta) {
+    const a2 = eq.bi, b2 = eq.bj;
+    if (a2.invMassSolve) {
+      a2.vlambda.addScaledVector(a2.invMassSolve * delta, eq.jacobianElementA.spatial, a2.vlambda);
+      a2.wlambda.addScaledVector(delta, this.angularA, a2.wlambda);
+    }
+    if (b2.invMassSolve) {
+      b2.vlambda.addScaledVector(b2.invMassSolve * delta, eq.jacobianElementB.spatial, b2.vlambda);
+      b2.wlambda.addScaledVector(delta, this.angularB, b2.wlambda);
+    }
+  }
+};
+var ContactSample = class {
+  constructor() {
+    this.a = new Vec3();
+    this.b = new Vec3();
+    this.normal = new Vec3();
+    this.tangent = new Vec3();
+    this.otherShape = -1;
+    this.impulse = 0;
+  }
+};
+var ContactCache = class {
+  constructor() {
+    this.heads = /* @__PURE__ */ new Map();
+    this.pool = [];
+    this.invalid = /* @__PURE__ */ new Set();
+    this.size = 0;
+  }
+  clear() {
+    this.heads.clear();
+    this.invalid.clear();
+    this.size = 0;
+  }
+  save(c2, u, v, dt) {
+    var _a, _b;
+    const reverse = c2.si.id > c2.sj.id;
+    const key = reverse ? c2.sj.id : c2.si.id;
+    const entry = (_a = this.pool)[_b = this.size] ?? (_a[_b] = new ContactSample());
+    this.size++;
+    entry.next = this.heads.get(key);
+    this.heads.set(key, entry);
+    entry.otherShape = reverse ? c2.si.id : c2.sj.id;
+    entry.a.copy(reverse ? c2.rj : c2.ri);
+    entry.b.copy(reverse ? c2.ri : c2.rj);
+    c2.ni.scale(reverse ? -1 : 1, entry.normal);
+    entry.impulse = c2.multiplier * (0.85 * dt);
+    const factor = reverse ? -0.85 * dt : 0.85 * dt;
+    u.t.scale(u.multiplier * factor, entry.tangent);
+    entry.tangent.addScaledVector(v.multiplier * factor, v.t, entry.tangent);
+  }
+  match(c2) {
+    if (this.invalid.size && (this.invalid.has(c2.bi.id) || this.invalid.has(c2.bj.id))) return;
+    let best;
+    let distance = 0.01;
+    const reverse = c2.si.id > c2.sj.id;
+    const key = reverse ? c2.sj.id : c2.si.id;
+    const other = reverse ? c2.si.id : c2.sj.id;
+    let remaining = 32;
+    for (let p = this.heads.get(key); p && remaining--; p = p.next) {
+      if (p.otherShape !== other || p.normal.dot(c2.ni) * (reverse ? -1 : 1) < 0.995) continue;
+      const d = p.a.distanceSquared(reverse ? c2.rj : c2.ri) + p.b.distanceSquared(reverse ? c2.ri : c2.rj);
+      if (d < distance) {
+        best = p;
+        distance = d;
+      }
+    }
+    if (best) {
+      best.otherShape = -1;
+      if (reverse) best.tangent.negate(best.tangent);
+    }
+    return best;
+  }
+};
+function side(a2, b2, p, n) {
+  const x = b2.x - a2.x, y = b2.y - a2.y, z = b2.z - a2.z;
+  const dx = p.x - a2.x, dy = p.y - a2.y, dz = p.z - a2.z;
+  return n.x * (y * dz - z * dy) + n.y * (z * dx - x * dz) + n.z * (x * dy - y * dx);
+}
+function reducePatch(equations, base, start, end, skip) {
+  const c2 = equations[base + start];
+  const n = c2.ni, planeA = n.dot(c2.ri), planeB = n.dot(c2.rj);
+  let first = start, second = start, far = 0;
+  for (let i = start; i < end; i++) {
+    const p = equations[base + i];
+    if (p.restitution || p.si.material !== c2.si.material || p.sj.material !== c2.sj.material || p.ni.dot(n) < 0.999999 || Math.abs(n.dot(p.ri) - planeA) > 1e-3 || Math.abs(n.dot(p.rj) - planeB) > 1e-3) return 0;
+    const distance = p.ri.distanceSquared(c2.ri);
+    if (distance > far) {
+      first = i;
+      far = distance;
+    }
+  }
+  const a2 = equations[base + first].ri;
+  far = 0;
+  for (let i = start; i < end; i++) {
+    const distance = equations[base + i].ri.distanceSquared(a2);
+    if (distance > far) {
+      second = i;
+      far = distance;
+    }
+  }
+  const b2 = equations[base + second].ri;
+  let left = -1, right = -1, min = -1e-6, max = 1e-6;
+  for (let i = start; i < end; i++) {
+    const s = side(a2, b2, equations[base + i].ri, n);
+    if (s < min) {
+      min = s;
+      right = i;
+    }
+    if (s > max) {
+      max = s;
+      left = i;
+    }
+  }
+  if (left < 0 || right < 0) return 0;
+  const l = equations[base + left].ri;
+  const r = equations[base + right].ri;
+  for (let i = start; i < end; i++) {
+    const p = equations[base + i].ri;
+    if (side(a2, r, p, n) < -1e-6 || side(r, b2, p, n) < -1e-6 || side(b2, l, p, n) < -1e-6 || side(l, a2, p, n) < -1e-6) return 0;
+  }
+  skip.fill(1, start, end);
+  skip[first] = skip[second] = skip[left] = skip[right] = 0;
+  return end - start - 4;
+}
+var ContactSolver = class extends GSSolver {
+  constructor() {
+    super(...arguments);
+    this.rows = [];
+    this.indices = [];
+    this.skip = new Uint8Array(0);
+    this.previous = new ContactCache();
+    this.next = new ContactCache();
+    this.dt = 0;
+    this.patchA = new Vec3();
+    this.patchB = new Vec3();
+    this.inertia = new Vec3();
+    this.patches = [];
+    this.supporting = /* @__PURE__ */ new Set();
+    this.reduced = 0;
+    this.reused = 0;
+  }
+  // Editing or waking one tree should not cold-start unrelated stacks.
+  invalidate(body) {
+    if (this.previous.size) this.previous.invalid.add(body.id);
+  }
+  solve(dt, world5) {
+    const eq = this.equations;
+    this.reduced = this.reused = 0;
+    const count = eq.length / 3, base = count * 2;
+    if (!count || !Number.isInteger(count) || !this.paired(count)) {
+      this.previous.clear();
+      return eq.length ? super.solve(dt, world5) : 0;
+    }
+    if (this.dt !== dt) this.previous.clear();
+    this.dt = dt;
+    if (this.skip.length < count) this.skip = new Uint8Array(count * 2);
+    const skip = this.skip;
+    skip.fill(0, 0, count);
+    this.supporting.clear();
+    this.patches.length = 0;
+    for (let i = 0; i < count; ) {
+      const c2 = eq[base + i];
+      let end = i + 1;
+      while (end < count && eq[base + end].bi === c2.bi && eq[base + end].bj === c2.bj) end++;
+      if (end - i > 4) this.reduced += reducePatch(eq, base, i, end, skip);
+      if (dt > 1 / 30 && Math.abs(c2.ni.y) > 0.999) {
+        if (c2.bi.type === Body.DYNAMIC && c2.bj.type === Body.DYNAMIC) {
+          this.supporting.add(c2.bi);
+          this.supporting.add(c2.bj);
+        }
+        if (end - i === 4) this.patches.push(base + i);
+      }
+      i = end;
+    }
+    for (const body of world5.bodies) {
+      body.updateSolveMassProperties();
+      body.vlambda.setZero();
+      body.wlambda.setZero();
+    }
+    const rows = this.rows, indices = this.indices;
+    let size = 0;
+    for (let i = 0; i < eq.length; i++) {
+      const e = eq[i];
+      if (skip[i < base ? i >> 1 : i - base]) {
+        e.multiplier = 0;
+        continue;
+      }
+      indices[size++] = i;
+      (rows[i] ?? (rows[i] = new Row())).prepare(e, dt);
+    }
+    for (let i = 0; i < count; i++) {
+      if (skip[i]) continue;
+      const c2 = eq[base + i];
+      if (c2.restitution || Math.abs(rows[base + i].rhs) > 1) continue;
+      const old = this.previous.match(c2);
+      if (!old) continue;
+      this.reused++;
+      const normal = rows[base + i];
+      normal.impulse = old.impulse;
+      normal.apply(c2, old.impulse);
+      for (let j = 2 * i; j < 2 * i + 2; j++) {
+        const t = eq[j], row = rows[j];
+        row.impulse = Math.max(t.minForce, Math.min(t.maxForce, old.tangent.dot(t.t)));
+        row.apply(t, row.impulse);
+      }
+    }
+    if (this.supporting.size) this.balanceSupports();
+    this.supporting.clear();
+    let iterations = 0;
+    for (; iterations < this.iterations; iterations++) {
+      let change = 0;
+      for (let j = 0; j < size; j++) {
+        const i = indices[j], e = eq[i], row = rows[i];
+        const old = row.impulse;
+        let delta = (row.rhs - e.computeGWlambda() - e.eps * old) * row.inverse;
+        if (old + delta < e.minForce) delta = e.minForce - old;
+        else if (old + delta > e.maxForce) delta = e.maxForce - old;
+        if (!delta) continue;
+        row.impulse += delta;
+        row.apply(e, delta);
+        change += Math.abs(delta);
+      }
+      if (change < this.tolerance) break;
+    }
+    for (const body of world5.bodies) {
+      body.vlambda.vmul(body.linearFactor, body.vlambda);
+      body.wlambda.vmul(body.angularFactor, body.wlambda);
+      body.velocity.vadd(body.vlambda, body.velocity);
+      body.angularVelocity.vadd(body.wlambda, body.angularVelocity);
+    }
+    for (let j = 0; j < size; j++) {
+      const i = indices[j];
+      eq[i].multiplier = rows[i].impulse / dt;
+    }
+    this.next.clear();
+    for (let i = 0; i < count; i++) {
+      const c2 = eq[base + i];
+      if (skip[i] || c2.restitution || c2.multiplier <= 0 || Math.abs(rows[base + i].rhs) > 1 || c2.bi.type === Body.DYNAMIC && c2.bi.sleepState === Body.SLEEPING || c2.bj.type === Body.DYNAMIC && c2.bj.sleepState === Body.SLEEPING) continue;
+      this.next.save(c2, eq[2 * i], eq[2 * i + 1], dt);
+    }
+    const temp = this.previous;
+    this.previous = this.next;
+    this.next = temp;
+    return iterations;
+  }
+  // A low-rate stack transmits load through several layers. First solve the
+  // common normal component of a four-point face, then let the usual rows
+  // resolve torques, individual limits and friction. The summed Jacobian
+  // applies four equal impulses, hence 4² in the translational mass term.
+  balanceSupports() {
+    const eq = this.equations, rows = this.rows, patches = this.patches;
+    const a2 = this.patchA, b2 = this.patchB;
+    let size = 0;
+    for (const start of patches) {
+      const first = eq[start];
+      if (!this.supporting.has(first.bi) && !this.supporting.has(first.bj)) continue;
+      a2.setZero();
+      b2.setZero();
+      let ok = true;
+      for (let i = start; i < start + 4; i++) {
+        const c2 = eq[i];
+        if (c2.restitution || first.ni.dot(c2.ni) < 0.999999 || c2.eps !== first.eps) {
+          ok = false;
+          break;
+        }
+        a2.vadd(c2.jacobianElementA.rotational, a2);
+        b2.vadd(c2.jacobianElementB.rotational, b2);
+      }
+      if (!ok) continue;
+      rows[start].patchInverse = 1 / (16 * (first.bi.invMassSolve + first.bj.invMassSolve) + a2.dot(first.bi.invInertiaWorldSolve.vmult(a2, this.inertia)) + b2.dot(first.bj.invInertiaWorldSolve.vmult(b2, this.inertia)) + 4 * first.eps);
+      patches[size++] = start;
+    }
+    for (let pass = 0; pass < 4; pass++) {
+      for (let j = 0; j < size; j++) {
+        const start = patches[j];
+        let rhs = 0, low = -Infinity, high = Infinity;
+        for (let i = start; i < start + 4; i++) {
+          const c2 = eq[i], row = rows[i];
+          rhs += row.rhs - c2.computeGWlambda() - c2.eps * row.impulse;
+          low = Math.max(low, c2.minForce - row.impulse);
+          high = Math.min(high, c2.maxForce - row.impulse);
+        }
+        const delta = Math.min(high, Math.max(low, rhs * rows[start].patchInverse));
+        if (!delta) continue;
+        for (let i = start; i < start + 4; i++) {
+          rows[i].impulse += delta;
+          rows[i].apply(eq[i], delta);
+        }
+      }
+    }
+  }
+  paired(count) {
+    const eq = this.equations;
+    for (let i = 0; i < count; i++) {
+      const c2 = eq[count * 2 + i], u = eq[2 * i], v = eq[2 * i + 1];
+      if (!(c2 instanceof ContactEquation) || !(u instanceof FrictionEquation) || !(v instanceof FrictionEquation) || !c2.si || !c2.sj || c2.bi !== u.bi || c2.bj !== u.bj || c2.bi !== v.bi || c2.bj !== v.bj || !c2.ri.almostEquals(u.ri) || !c2.rj.almostEquals(u.rj)) return false;
+    }
+    return true;
+  }
+};
+
+// src/physics/simulation/SleepIslands.ts
+var SleepIslands = class {
+  constructor(waitingForTerrain) {
+    this.waitingForTerrain = waitingForTerrain;
+    this.parent = /* @__PURE__ */ new Map();
+    this.quietSince = /* @__PURE__ */ new Map();
+    this.asleep = /* @__PURE__ */ new WeakMap();
+    this.resting = [];
+  }
+  root(body) {
+    let parent = this.parent.get(body);
+    if (!parent) {
+      this.parent.set(body, body);
+      return body;
+    }
+    while (parent !== body) {
+      const grandparent = this.parent.get(parent);
+      this.parent.set(body, grandparent);
+      body = parent;
+      parent = grandparent;
+    }
+    return body;
+  }
+  synchronize(world5) {
+    const parents = this.parent, times = this.quietSince;
+    let lastA, lastB;
+    for (const c2 of world5.contacts) {
+      if (c2.bi.type !== Body.DYNAMIC || c2.bj.type !== Body.DYNAMIC || !c2.enabled || c2.bi.isTrigger || c2.bj.isTrigger || lastA === c2.bi && lastB === c2.bj) continue;
+      lastA = c2.bi;
+      lastB = c2.bj;
+      if (c2.bi.sleepState === Body.SLEEPING || c2.bj.sleepState === Body.SLEEPING) {
+        const support = c2.bi.sleepState === Body.SLEEPING ? c2.bi : c2.bj;
+        const moving = support === c2.bi ? c2.bj : c2.bi;
+        if (moving.allowSleep && moving.sleepState === Body.SLEEPY && !this.waitingForTerrain(support) && world5.time - moving.timeLastSleepy > moving.sleepTimeLimit) this.resting.push(support, moving);
+        continue;
+      }
+      const a2 = this.root(c2.bi), b2 = this.root(c2.bj);
+      if (a2 !== b2) parents.set(b2, a2);
+    }
+    if (!parents.size && !this.resting.length) return;
+    for (const body of parents.keys()) {
+      const root = this.root(body);
+      const quiet = body.allowSleep && body.sleepState === Body.SLEEPY && body.velocity.lengthSquared() + body.angularVelocity.lengthSquared() <= body.sleepSpeedLimit ** 2;
+      const since = quiet ? body.timeLastSleepy : world5.time;
+      times.set(root, Math.max(times.get(root) ?? -Infinity, since));
+    }
+    for (const body of parents.keys()) {
+      const root = this.root(body);
+      const since = times.get(root);
+      body.timeLastSleepy = since;
+      if (world5.time - since <= body.sleepTimeLimit) continue;
+      this.linkSleeping(root, body);
+    }
+    parents.clear();
+    times.clear();
+    for (let i = 0; i < this.resting.length; i += 2) {
+      const moving = this.resting[i + 1];
+      if (world5.time - moving.timeLastSleepy > moving.sleepTimeLimit && moving.velocity.lengthSquared() + moving.angularVelocity.lengthSquared() <= moving.sleepSpeedLimit ** 2) {
+        this.linkSleeping(this.resting[i], moving);
+      }
+    }
+    this.resting.length = 0;
+  }
+  linkSleeping(a2, b2) {
+    let group = this.asleep.get(a2);
+    if (!group && this.asleep.has(b2)) {
+      this.linkSleeping(b2, a2);
+      return;
+    }
+    if (!group) this.asleep.set(a2, group = /* @__PURE__ */ new Set([a2]));
+    const other = this.asleep.get(b2);
+    if (group === other) return;
+    if (other) {
+      for (const body of other) {
+        group.add(body);
+        this.asleep.set(body, group);
+      }
+    } else {
+      group.add(b2);
+      this.asleep.set(b2, group);
+    }
+  }
+  wakePartners(body) {
+    const group = this.asleep.get(body);
+    if (!group) return;
+    for (const member of group) this.asleep.delete(member);
+    for (const member of group) {
+      if (member !== body && member.sleepState === Body.SLEEPING) member.wakeUp();
+    }
+  }
+};
+
+// src/physics/collision/OrientedBoxAabbSat.ts
+var AXIS_EPSILON = 1e-10;
+var AXIS_STRIDE = 7;
+var MAXIMUM_AXIS_COUNT = 15;
+var AXIS_COUNT_INDEX = 0;
+var FIRST_AXIS_INDEX = 1;
+function prepareOrientedBoxAabbSatAxes(rotation, halfX, halfY, halfZ) {
+  const axes = new Float64Array(FIRST_AXIS_INDEX + MAXIMUM_AXIS_COUNT * AXIS_STRIDE);
+  let count = 0;
+  count = appendAxis(axes, count, rotation.r00, rotation.r10, rotation.r20, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, rotation.r01, rotation.r11, rotation.r21, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, rotation.r02, rotation.r12, rotation.r22, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, 1, 0, 0, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, 0, 1, 0, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, 0, 0, 1, rotation, halfX, halfY, halfZ);
+  count = appendCrossAxes(axes, count, rotation.r00, rotation.r10, rotation.r20, rotation, halfX, halfY, halfZ);
+  count = appendCrossAxes(axes, count, rotation.r01, rotation.r11, rotation.r21, rotation, halfX, halfY, halfZ);
+  count = appendCrossAxes(axes, count, rotation.r02, rotation.r12, rotation.r22, rotation, halfX, halfY, halfZ);
+  axes[AXIS_COUNT_INDEX] = count;
+  return axes;
+}
+function findOrientedBoxAabbContactNormal(preparedAxes, deltaX, deltaY, deltaZ, sensorHalfX, sensorHalfY, sensorHalfZ, separationMargin) {
+  let minimumOverlap = Number.POSITIVE_INFINITY;
+  let normalX = 0;
+  let normalY = 1;
+  let normalZ = 0;
+  const axisCount = preparedAxes[AXIS_COUNT_INDEX];
+  let offset = FIRST_AXIS_INDEX;
+  for (let index = 0; index < axisCount; index++, offset += AXIS_STRIDE) {
+    const axisX = preparedAxes[offset];
+    const axisY = preparedAxes[offset + 1];
+    const axisZ = preparedAxes[offset + 2];
+    const distance = deltaX * axisX + deltaY * axisY + deltaZ * axisZ;
+    const sensorRadius = sensorHalfX * preparedAxes[offset + 3] + sensorHalfY * preparedAxes[offset + 4] + sensorHalfZ * preparedAxes[offset + 5];
+    const overlap = preparedAxes[offset + 6] + sensorRadius - Math.abs(distance);
+    if (overlap < -separationMargin) return void 0;
+    if (overlap < minimumOverlap) {
+      const direction = distance < 0 ? -1 : 1;
+      minimumOverlap = overlap;
+      normalX = axisX * direction;
+      normalY = axisY * direction;
+      normalZ = axisZ * direction;
+    }
+  }
+  return { normalX, normalY, normalZ };
+}
+function appendCrossAxes(axes, count, axisX, axisY, axisZ, rotation, halfX, halfY, halfZ) {
+  count = appendAxis(axes, count, 0, axisZ, -axisY, rotation, halfX, halfY, halfZ);
+  count = appendAxis(axes, count, -axisZ, 0, axisX, rotation, halfX, halfY, halfZ);
+  return appendAxis(axes, count, axisY, -axisX, 0, rotation, halfX, halfY, halfZ);
+}
+function appendAxis(axes, count, axisX, axisY, axisZ, rotation, halfX, halfY, halfZ) {
+  const length2 = Math.hypot(axisX, axisY, axisZ);
+  if (length2 <= AXIS_EPSILON) return count;
+  const unitX = axisX / length2;
+  const unitY = axisY / length2;
+  const unitZ = axisZ / length2;
+  const offset = FIRST_AXIS_INDEX + count * AXIS_STRIDE;
+  axes[offset] = unitX;
+  axes[offset + 1] = unitY;
+  axes[offset + 2] = unitZ;
+  axes[offset + 3] = Math.abs(unitX);
+  axes[offset + 4] = Math.abs(unitY);
+  axes[offset + 5] = Math.abs(unitZ);
+  axes[offset + 6] = halfX * Math.abs(
+    rotation.r00 * unitX + rotation.r10 * unitY + rotation.r20 * unitZ
+  ) + halfY * Math.abs(
+    rotation.r01 * unitX + rotation.r11 * unitY + rotation.r21 * unitZ
+  ) + halfZ * Math.abs(
+    rotation.r02 * unitX + rotation.r12 * unitY + rotation.r22 * unitZ
+  );
+  return count + 1;
+}
 
 // src/physics/world/sensor/ChunkIndex.ts
 var WORLD_MESH_CHUNK_SIZE = 8;
@@ -17980,6 +19258,7 @@ function normalizeCompoundChild(child, index) {
     childLocation
   );
   return {
+    blockMaterialTypeId: child.blockMaterialTypeId,
     centroid,
     collisionTag: child.collisionTag,
     collisionResponse: child.collisionResponse !== false,
@@ -18299,6 +19578,7 @@ function normalizeHalfExtent(value) {
 }
 function normalizedColliderShapeSignature(shape) {
   return JSON.stringify({
+    blockMaterialTypeId: shape.blockMaterialTypeId,
     collisionResponse: shape.collisionResponse !== false,
     collisionTag: shape.collisionTag,
     location: shape.location,
@@ -18311,7 +19591,6 @@ function normalizedColliderShapeSignature(shape) {
 import { BlockVolume } from "@minecraft/server";
 
 // src/physics/core/GreedyBoxMesher.ts
-var _cellCount, _defaultGroupValue, _groups, _strideX, _strideZ, _strideXZ, _voxels;
 var GreedyBoxMesher = class {
   constructor(sizeX, sizeY, sizeZ, materialId = "world_block", collisionResponse = true) {
     this.sizeX = sizeX;
@@ -18319,23 +19598,16 @@ var GreedyBoxMesher = class {
     this.sizeZ = sizeZ;
     this.materialId = materialId;
     this.collisionResponse = collisionResponse;
-    __privateAdd(this, _cellCount);
-    __privateAdd(this, _defaultGroupValue);
-    __privateAdd(this, _groups);
-    __privateAdd(this, _strideX);
-    __privateAdd(this, _strideZ);
-    __privateAdd(this, _strideXZ);
-    __privateAdd(this, _voxels);
-    __privateSet(this, _cellCount, sizeX * sizeY * sizeZ);
-    __privateSet(this, _strideX, sizeX + 1);
-    __privateSet(this, _strideZ, sizeZ + 1);
-    __privateSet(this, _strideXZ, __privateGet(this, _strideX) * __privateGet(this, _strideZ));
-    __privateSet(this, _defaultGroupValue, 1 + __privateGet(this, _strideX) + __privateGet(this, _strideXZ));
-    __privateSet(this, _voxels, new Uint8Array(__privateGet(this, _cellCount)));
-    __privateSet(this, _groups, new Uint32Array(__privateGet(this, _cellCount)));
+    this.cellCount = sizeX * sizeY * sizeZ;
+    this.strideX = sizeX + 1;
+    this.strideZ = sizeZ + 1;
+    this.strideXZ = this.strideX * this.strideZ;
+    this.defaultGroupValue = 1 + this.strideX + this.strideXZ;
+    this.voxels = new Uint8Array(this.cellCount);
+    this.groups = new Uint32Array(this.cellCount);
   }
   setVoxel(x, y, z) {
-    __privateGet(this, _voxels)[x + z * this.sizeX + y * this.sizeX * this.sizeZ] = 1;
+    this.voxels[x + z * this.sizeX + y * this.sizeX * this.sizeZ] = 1;
   }
   meshBoxes(originX, originY, originZ) {
     const groups = this.buildGroups();
@@ -18347,9 +19619,9 @@ var GreedyBoxMesher = class {
         for (let x = 0; x < this.sizeX; x++) {
           const group = groups[rowBase + x];
           if (group === 0) continue;
-          const sizeX = group % __privateGet(this, _strideX);
-          const sizeZ = Math.floor(group / __privateGet(this, _strideX)) % __privateGet(this, _strideZ);
-          const sizeY = Math.floor(group / __privateGet(this, _strideXZ)) % (this.sizeY + 1);
+          const sizeX = group % this.strideX;
+          const sizeZ = Math.floor(group / this.strideX) % this.strideZ;
+          const sizeY = Math.floor(group / this.strideXZ) % (this.sizeY + 1);
           boxes.push({
             collisionResponse: this.collisionResponse,
             materialId: this.materialId,
@@ -18366,10 +19638,10 @@ var GreedyBoxMesher = class {
     return boxes;
   }
   buildGroups() {
-    const groups = __privateGet(this, _groups);
-    const voxels = __privateGet(this, _voxels);
-    for (let index = 0; index < __privateGet(this, _cellCount); index++) {
-      groups[index] = voxels[index] === 0 ? 0 : __privateGet(this, _defaultGroupValue);
+    const groups = this.groups;
+    const voxels = this.voxels;
+    for (let index = 0; index < this.cellCount; index++) {
+      groups[index] = voxels[index] === 0 ? 0 : this.defaultGroupValue;
     }
     for (let y = 0; y < this.sizeY; y++) {
       const yBase = y * this.sizeX * this.sizeZ;
@@ -18378,7 +19650,7 @@ var GreedyBoxMesher = class {
         for (let x = 1; x < this.sizeX; x++) {
           const index = rowBase + x;
           if (voxels[index] === 0 || voxels[index - 1] === 0 || groups[index - 1] === 0) continue;
-          groups[index] += groups[index - 1] % __privateGet(this, _strideX);
+          groups[index] += groups[index - 1] % this.strideX;
           groups[index - 1] = 0;
         }
       }
@@ -18393,8 +19665,8 @@ var GreedyBoxMesher = class {
           const previousIndex = previousRowBase + x;
           const previousGroup = groups[previousIndex];
           const currentGroup = groups[index];
-          if (voxels[index] === 0 || voxels[previousIndex] === 0 || previousGroup === 0 || currentGroup === 0 || previousGroup % __privateGet(this, _strideX) !== currentGroup % __privateGet(this, _strideX)) continue;
-          groups[index] += Math.floor(previousGroup / __privateGet(this, _strideX)) % __privateGet(this, _strideZ) * __privateGet(this, _strideX);
+          if (voxels[index] === 0 || voxels[previousIndex] === 0 || previousGroup === 0 || currentGroup === 0 || previousGroup % this.strideX !== currentGroup % this.strideX) continue;
+          groups[index] += Math.floor(previousGroup / this.strideX) % this.strideZ * this.strideX;
           groups[previousIndex] = 0;
         }
       }
@@ -18410,8 +19682,8 @@ var GreedyBoxMesher = class {
           const previousIndex = previousRowBase + x;
           const previousGroup = groups[previousIndex];
           const currentGroup = groups[index];
-          if (voxels[index] === 0 || voxels[previousIndex] === 0 || previousGroup === 0 || currentGroup === 0 || previousGroup % __privateGet(this, _strideX) !== currentGroup % __privateGet(this, _strideX) || Math.floor(previousGroup / __privateGet(this, _strideX)) % __privateGet(this, _strideZ) !== Math.floor(currentGroup / __privateGet(this, _strideX)) % __privateGet(this, _strideZ)) continue;
-          groups[index] += Math.floor(previousGroup / __privateGet(this, _strideXZ)) % (this.sizeY + 1) * __privateGet(this, _strideXZ);
+          if (voxels[index] === 0 || voxels[previousIndex] === 0 || previousGroup === 0 || currentGroup === 0 || previousGroup % this.strideX !== currentGroup % this.strideX || Math.floor(previousGroup / this.strideX) % this.strideZ !== Math.floor(currentGroup / this.strideX) % this.strideZ) continue;
+          groups[index] += Math.floor(previousGroup / this.strideXZ) % (this.sizeY + 1) * this.strideXZ;
           groups[previousIndex] = 0;
         }
       }
@@ -18419,13 +19691,6 @@ var GreedyBoxMesher = class {
     return groups;
   }
 };
-_cellCount = new WeakMap();
-_defaultGroupValue = new WeakMap();
-_groups = new WeakMap();
-_strideX = new WeakMap();
-_strideZ = new WeakMap();
-_strideXZ = new WeakMap();
-_voxels = new WeakMap();
 
 // src/physics/world/BlockScan.ts
 var WORLD_BLOCK_SLEEP_BATCH_MIN_SCAN_VOLUME = 256;
@@ -18503,8 +19768,8 @@ function scanSleepingEnvironment(dimension, cluster, blockProperties, sensorPred
   const entries = [
     `${bounds.minX},${bounds.minY},${bounds.minZ}:${bounds.maxX},${bounds.maxY},${bounds.maxZ}`
   ];
-  const scanVolume = worldScanCoverageVolume(coverage, sizeX, sizeY, sizeZ);
-  const batchLocations = scanVolume >= WORLD_BLOCK_SLEEP_BATCH_MIN_SCAN_VOLUME ? getBatchWorldScanLocations(dimension, bounds, coverage) : void 0;
+  const scanVolume2 = worldScanCoverageVolume(coverage, sizeX, sizeY, sizeZ);
+  const batchLocations = scanVolume2 >= WORLD_BLOCK_SLEEP_BATCH_MIN_SCAN_VOLUME ? getBatchWorldScanLocations(dimension, bounds, coverage) : void 0;
   const scan = (x, y, z) => {
     const block = safeGetBlock(dimension, { x, y, z });
     if (block === void 0 || block.isAir) return;
@@ -18690,15 +19955,25 @@ function isLocationRetainedByShadowScan(shapes, location) {
   }
   return false;
 }
-function getBatchWorldScanLocations(dimension, bounds, coverage) {
+function scanVolume(bounds) {
+  return new BlockVolume(
+    { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
+    { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ }
+  );
+}
+function isWorldScanEmpty(dimension, bounds) {
+  if (typeof dimension.containsBlock !== "function") return false;
+  try {
+    return dimension.containsBlock(scanVolume(bounds), WORLD_SCAN_NON_AIR_FILTER, false) === false;
+  } catch {
+    return false;
+  }
+}
+function getBatchWorldScanLocations(dimension, bounds, coverage, allowUnloadedChunks = true) {
   if (typeof dimension.getBlocks !== "function") return void 0;
   const locations = [];
   try {
-    const volume = new BlockVolume(
-      { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
-      { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ }
-    );
-    const matches = dimension.getBlocks(volume, WORLD_SCAN_NON_AIR_FILTER, true);
+    const matches = dimension.getBlocks(scanVolume(bounds), WORLD_SCAN_NON_AIR_FILTER, allowUnloadedChunks);
     for (const location of matches.getBlockLocationIterator()) {
       if (isLocationCoveredByWorldScan(coverage, location)) locations.push(location);
     }
@@ -18821,6 +20096,30 @@ var WORLD_SENSOR_BIN_SIZE = 2;
 var WORLD_SENSOR_BINS_PER_AXIS = WORLD_MESH_CACHE_CHUNK_SIZE / WORLD_SENSOR_BIN_SIZE;
 var WORLD_SENSOR_BIN_COUNT = WORLD_SENSOR_BINS_PER_AXIS ** 3;
 var EMPTY_WORLD_MESH_CHUNKS = /* @__PURE__ */ new Map();
+var EMPTY_FLUID_SURFACES = /* @__PURE__ */ new Map();
+function changedWorldMeshCells(previous, chunk) {
+  const changes = new Set(previous ? previous.split(";") : []);
+  if (chunk.signature) {
+    for (const entry of chunk.signature.split(";")) {
+      if (!changes.delete(entry)) changes.add(entry);
+    }
+  }
+  const cells = [];
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  for (const entry of changes) {
+    const separator = entry.indexOf(":");
+    if (entry[separator + 1] === "n") continue;
+    const index = Number(entry.slice(0, separator));
+    cells.push({
+      x: chunk.bounds.minX + index % size,
+      y: chunk.bounds.minY + Math.floor(index / (size * size)),
+      z: chunk.bounds.minZ + Math.floor(index / size) % size,
+      // Partial shapes can extend above the cell (fences and walls).
+      height: entry[separator + 1] === "s" && !entry.endsWith(":f") ? 2 : 1
+    });
+  }
+  return cells;
+}
 function worldSensorBinCoordinate(coordinate, chunkOrigin2) {
   return Math.max(0, Math.min(
     WORLD_SENSOR_BINS_PER_AXIS - 1,
@@ -18861,15 +20160,25 @@ function scanWorldMeshChunk(dimension, originX, originY, originZ, currentTick, b
     minZ: originZ
   };
   const coverage = { bounds, sizeZ: WORLD_MESH_CACHE_CHUNK_SIZE };
+  const batchLocations = getBatchWorldScanLocations(dimension, bounds, coverage, false);
+  if (batchLocations?.length === 0) {
+    return {
+      bounds,
+      dimension,
+      fluidSurfaces: EMPTY_FLUID_SURFACES,
+      groups: [],
+      indexedSensorBoxBins: [],
+      indexedSensorBoxes: [],
+      indexedSensorBoxVisitMarks: [],
+      lastAuditedTick: currentTick,
+      lastUsedTick: currentTick,
+      scannedTick: currentTick,
+      signature: ""
+    };
+  }
   const fluidSurfaces = /* @__PURE__ */ new Map();
   const groupBoxes = /* @__PURE__ */ new Map();
-  const indexedSensorMesher = new GreedyBoxMesher(
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    WORLD_MESH_CACHE_CHUNK_SIZE,
-    "world_block",
-    false
-  );
+  let indexedSensorMesher;
   const meshers = /* @__PURE__ */ new Map();
   const signatureEntries = [];
   const scan = (location) => {
@@ -18895,6 +20204,13 @@ function scanWorldMeshChunk(dimension, originX, originY, originZ, currentTick, b
       `${index}:${collisionResponse ? "s" : "n"}:${materialId}:` + collisionShapeSignature(shape)
     );
     if (sensor && shape === "full") {
+      indexedSensorMesher ?? (indexedSensorMesher = new GreedyBoxMesher(
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        WORLD_MESH_CACHE_CHUNK_SIZE,
+        "world_block",
+        false
+      ));
       indexedSensorMesher.setVoxel(
         location.x - originX,
         location.y - originY,
@@ -18936,7 +20252,6 @@ function scanWorldMeshChunk(dimension, originX, originY, originZ, currentTick, b
     }
     return true;
   };
-  const batchLocations = getBatchWorldScanLocations(dimension, bounds, coverage);
   if (batchLocations !== void 0) {
     for (const location of batchLocations) {
       if (!scan(location)) return void 0;
@@ -18970,9 +20285,9 @@ function scanWorldMeshChunk(dimension, originX, originY, originZ, currentTick, b
     sortGreedyBoxes(group.boxes);
     return group;
   });
-  const indexedSensorBoxes = indexedSensorMesher.meshBoxes(originX, originY, originZ);
+  const indexedSensorBoxes = indexedSensorMesher?.meshBoxes(originX, originY, originZ) ?? [];
   sortGreedyBoxes(indexedSensorBoxes);
-  const indexedSensorBoxBins = createIndexedWorldSensorBoxBins(
+  const indexedSensorBoxBins = indexedSensorBoxes.length === 0 ? [] : createIndexedWorldSensorBoxBins(
     indexedSensorBoxes,
     originX,
     originY,
@@ -18993,7 +20308,35 @@ function scanWorldMeshChunk(dimension, originX, originY, originZ, currentTick, b
     signature: signatureEntries.join(";")
   };
 }
-function getWorldMeshChunkRequests(dimension, bounds) {
+function worldMeshChunkMask(bounds, members) {
+  if (members.length <= 1) return void 0;
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  const x0 = Math.floor(bounds.minX / size);
+  const y0 = Math.floor(bounds.minY / size);
+  const z0 = Math.floor(bounds.minZ / size);
+  const nx = Math.floor(bounds.maxX / size) - x0 + 1;
+  const nz = Math.floor(bounds.maxZ / size) - z0 + 1;
+  const ny = Math.floor(bounds.maxY / size) - y0 + 1;
+  const volume = nx * ny * nz;
+  if (volume <= 8 || volume > 4096) return void 0;
+  const mask = new Uint32Array(Math.ceil(volume / 32));
+  for (const member of members) {
+    const minX = Math.floor(member.minX / size) - x0;
+    const minZ = Math.floor(member.minZ / size) - z0;
+    const minY = Math.floor(member.minY / size) - y0;
+    const maxX = Math.floor(member.maxX / size) - x0;
+    const maxZ = Math.floor(member.maxZ / size) - z0;
+    const maxY = Math.floor(member.maxY / size) - y0;
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        const row = (y * nz + z) * nx;
+        for (let i = row + minX; i <= row + maxX; i++) mask[i >>> 5] |= 1 << (i & 31);
+      }
+    }
+  }
+  return mask;
+}
+function getWorldMeshChunkRequests(dimension, bounds, mask) {
   const requests = [];
   const minX = worldMeshChunkOrigin(bounds.minX);
   const maxX = worldMeshChunkOrigin(bounds.maxX);
@@ -19001,17 +20344,19 @@ function getWorldMeshChunkRequests(dimension, bounds) {
   const maxY = worldMeshChunkOrigin(bounds.maxY);
   const minZ = worldMeshChunkOrigin(bounds.minZ);
   const maxZ = worldMeshChunkOrigin(bounds.maxZ);
+  let index = 0;
   for (let y = minY; y <= maxY; y += WORLD_MESH_CACHE_CHUNK_SIZE) {
     for (let z = minZ; z <= maxZ; z += WORLD_MESH_CACHE_CHUNK_SIZE) {
-      for (let x = minX; x <= maxX; x += WORLD_MESH_CACHE_CHUNK_SIZE) {
+      for (let x = minX; x <= maxX; x += WORLD_MESH_CACHE_CHUNK_SIZE, index++) {
+        if (mask && !(mask[index >>> 5] & 1 << (index & 31))) continue;
         requests.push({ dimension, originX: x, originY: y, originZ: z });
       }
     }
   }
   return requests;
 }
-function worldMeshChunkRegionSignature(bounds) {
-  return [
+function worldMeshChunkRegionSignature(bounds, mask) {
+  const region = [
     worldMeshChunkOrigin(bounds.minX),
     worldMeshChunkOrigin(bounds.minY),
     worldMeshChunkOrigin(bounds.minZ),
@@ -19019,6 +20364,7 @@ function worldMeshChunkRegionSignature(bounds) {
     worldMeshChunkOrigin(bounds.maxY),
     worldMeshChunkOrigin(bounds.maxZ)
   ].join(",");
+  return mask ? `${region}|${mask.join(",")}` : region;
 }
 function getMissingWorldMeshScanClusters(dimension, clusters, cache) {
   const missing = [];
@@ -19075,80 +20421,6 @@ function worldMeshChunkOrigin(coordinate) {
 }
 function worldMeshChunkKey(dimension, originX, originY, originZ) {
   return `${dimension.id}|${originX},${originY},${originZ}`;
-}
-
-// src/physics/collision/OrientedBoxAabbSat.ts
-var AXIS_EPSILON = 1e-10;
-var AXIS_STRIDE = 7;
-var MAXIMUM_AXIS_COUNT = 15;
-var AXIS_COUNT_INDEX = 0;
-var FIRST_AXIS_INDEX = 1;
-function prepareOrientedBoxAabbSatAxes(rotation, halfX, halfY, halfZ) {
-  const axes = new Float64Array(FIRST_AXIS_INDEX + MAXIMUM_AXIS_COUNT * AXIS_STRIDE);
-  let count = 0;
-  count = appendAxis(axes, count, rotation.r00, rotation.r10, rotation.r20, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, rotation.r01, rotation.r11, rotation.r21, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, rotation.r02, rotation.r12, rotation.r22, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, 1, 0, 0, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, 0, 1, 0, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, 0, 0, 1, rotation, halfX, halfY, halfZ);
-  count = appendCrossAxes(axes, count, rotation.r00, rotation.r10, rotation.r20, rotation, halfX, halfY, halfZ);
-  count = appendCrossAxes(axes, count, rotation.r01, rotation.r11, rotation.r21, rotation, halfX, halfY, halfZ);
-  count = appendCrossAxes(axes, count, rotation.r02, rotation.r12, rotation.r22, rotation, halfX, halfY, halfZ);
-  axes[AXIS_COUNT_INDEX] = count;
-  return axes;
-}
-function findOrientedBoxAabbContactNormal(preparedAxes, deltaX, deltaY, deltaZ, sensorHalfX, sensorHalfY, sensorHalfZ, separationMargin) {
-  let minimumOverlap = Number.POSITIVE_INFINITY;
-  let normalX = 0;
-  let normalY = 1;
-  let normalZ = 0;
-  const axisCount = preparedAxes[AXIS_COUNT_INDEX];
-  let offset = FIRST_AXIS_INDEX;
-  for (let index = 0; index < axisCount; index++, offset += AXIS_STRIDE) {
-    const axisX = preparedAxes[offset];
-    const axisY = preparedAxes[offset + 1];
-    const axisZ = preparedAxes[offset + 2];
-    const distance = deltaX * axisX + deltaY * axisY + deltaZ * axisZ;
-    const sensorRadius = sensorHalfX * preparedAxes[offset + 3] + sensorHalfY * preparedAxes[offset + 4] + sensorHalfZ * preparedAxes[offset + 5];
-    const overlap = preparedAxes[offset + 6] + sensorRadius - Math.abs(distance);
-    if (overlap < -separationMargin) return void 0;
-    if (overlap < minimumOverlap) {
-      const direction = distance < 0 ? -1 : 1;
-      minimumOverlap = overlap;
-      normalX = axisX * direction;
-      normalY = axisY * direction;
-      normalZ = axisZ * direction;
-    }
-  }
-  return { normalX, normalY, normalZ };
-}
-function appendCrossAxes(axes, count, axisX, axisY, axisZ, rotation, halfX, halfY, halfZ) {
-  count = appendAxis(axes, count, 0, axisZ, -axisY, rotation, halfX, halfY, halfZ);
-  count = appendAxis(axes, count, -axisZ, 0, axisX, rotation, halfX, halfY, halfZ);
-  return appendAxis(axes, count, axisY, -axisX, 0, rotation, halfX, halfY, halfZ);
-}
-function appendAxis(axes, count, axisX, axisY, axisZ, rotation, halfX, halfY, halfZ) {
-  const length2 = Math.hypot(axisX, axisY, axisZ);
-  if (length2 <= AXIS_EPSILON) return count;
-  const unitX = axisX / length2;
-  const unitY = axisY / length2;
-  const unitZ = axisZ / length2;
-  const offset = FIRST_AXIS_INDEX + count * AXIS_STRIDE;
-  axes[offset] = unitX;
-  axes[offset + 1] = unitY;
-  axes[offset + 2] = unitZ;
-  axes[offset + 3] = Math.abs(unitX);
-  axes[offset + 4] = Math.abs(unitY);
-  axes[offset + 5] = Math.abs(unitZ);
-  axes[offset + 6] = halfX * Math.abs(
-    rotation.r00 * unitX + rotation.r10 * unitY + rotation.r20 * unitZ
-  ) + halfY * Math.abs(
-    rotation.r01 * unitX + rotation.r11 * unitY + rotation.r21 * unitZ
-  ) + halfZ * Math.abs(
-    rotation.r02 * unitX + rotation.r12 * unitY + rotation.r22 * unitZ
-  );
-  return count + 1;
 }
 
 // src/physics/world/sensor/Scan.ts
@@ -19360,6 +20632,7 @@ var DEFAULT_SLEEP_SPEED_LIMIT = 0.14;
 var DEFAULT_SLEEP_TIME_LIMIT_SECONDS = 1.1;
 var DEFAULT_CONTACT_STIFFNESS = 1e7;
 var DEFAULT_CONTACT_RELAXATION = 3;
+var BOX_CONTACT_SLOP = 1 / 256;
 var TRANSFORM_POSITION_WRITE_THRESHOLD = 1 / 1024;
 var TRANSFORM_ROTATION_WRITE_THRESHOLD_DEGREES = 0.05;
 var DEFAULT_VISUAL_ENTITY_TYPE_ID = "treephysics:block";
@@ -19374,7 +20647,9 @@ var DEFAULT_VISUAL_PROPERTY_MAP = {
 var SABLE_DEFAULT_UNIVERSAL_DRAG = 0.09;
 var SABLE_BASE_CONTACT_FRICTION = 0.525;
 var DEFAULT_WORLD_BLOCK_SCAN_MARGIN = 1;
+var SLEEP_CONTACT_MARGIN = 1 / 16;
 var DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN = 3;
+var MAX_FORWARD_SWEEP_MARGIN = 12;
 var WORLD_BLOCK_SLEEP_SUPPORT_SCAN_INTERVAL_TICKS = 10;
 var WORLD_BLOCK_SLEEP_ENVIRONMENT_SCAN_INTERVAL_TICKS = 20;
 var DEFAULT_FLUID_DENSITY = 1.05;
@@ -19403,10 +20678,11 @@ function isCannonWorldMeshAuditCandidatePreferred(candidate, current) {
   return candidate.scannedAgeTicks > current.scannedAgeTicks;
 }
 var DEFAULT_CONTACT_PROPERTIES = { friction: 1, restitution: 0 };
-var _body4, _runtime;
+var _body4, _tensor, _runtime;
 var CannonKernelBody = class {
   constructor(id, runtime, body, name) {
     __privateAdd(this, _body4);
+    __privateAdd(this, _tensor);
     __privateAdd(this, _runtime);
     this.id = id;
     __privateSet(this, _runtime, runtime);
@@ -19505,6 +20781,7 @@ var CannonKernelBody = class {
     };
   }
   getInertiaTensor() {
+    if (__privateGet(this, _tensor)) return { ...__privateGet(this, _tensor) };
     return {
       m00: __privateGet(this, _body4).inertia.x,
       m01: 0,
@@ -19529,6 +20806,10 @@ var CannonKernelBody = class {
   get lavaSubmersionRatio() {
     return __privateGet(this, _runtime).getBodyLavaSubmersionRatio(this.id);
   }
+  getRenderQuaternion() {
+    const { x, y, z, w } = __privateGet(this, _body4).quaternion;
+    return { x, y, z, w };
+  }
   getVisualRotation(reference) {
     return quaternionToContinuousEulerDegreesYzx(__privateGet(this, _body4).quaternion, reference);
   }
@@ -19550,8 +20831,9 @@ var CannonKernelBody = class {
   setRotation(rotation) {
     if (!isFiniteVector(rotation)) return;
     __privateGet(this, _body4).quaternion.copy(toCannonQuaternion(rotation));
+    __privateGet(this, _body4).updateInertiaWorld(true);
     __privateGet(this, _body4).aabbNeedsUpdate = true;
-    this.wakeUp();
+    __privateGet(this, _runtime).wakeBody(this.id, true);
     this.writeTransform();
   }
   applyForce(force, coordinateSpace = "world") {
@@ -19638,7 +20920,7 @@ var CannonKernelBody = class {
     if (__privateGet(this, _body4).type !== Body.DYNAMIC || !Number.isFinite(mass) || mass <= 0) return;
     __privateGet(this, _body4).mass = mass;
     updateDynamicBodyMassProperties(__privateGet(this, _body4));
-    this.wakeUp();
+    __privateGet(this, _runtime).wakeBody(this.id, true);
   }
   setBuoyancyPoints(points) {
     __privateGet(this, _runtime).setBodyBuoyancyPoints(this.id, points);
@@ -19673,11 +20955,15 @@ var CannonKernelBody = class {
     );
     __privateGet(this, _runtime).updateBodyShapeOffset(this.id);
     __privateGet(this, _body4).aabbNeedsUpdate = true;
-    this.wakeUp();
+    __privateGet(this, _runtime).wakeBody(this.id, true);
     this.writeTransform();
   }
   setInertia(inertia) {
     if (__privateGet(this, _body4).type !== Body.DYNAMIC) return;
+    if (__privateGet(this, _tensor)) {
+      __privateSet(this, _tensor, void 0);
+      __privateGet(this, _body4).updateInertiaWorld = Body.prototype.updateInertiaWorld;
+    }
     __privateGet(this, _body4).inertia.set(
       Math.max(0, inertia.x),
       Math.max(0, inertia.y),
@@ -19689,16 +20975,39 @@ var CannonKernelBody = class {
       inertia.z > 0 ? 1 / inertia.z : 0
     );
     __privateGet(this, _body4).updateInertiaWorld(true);
-    this.wakeUp();
+    __privateGet(this, _runtime).wakeBody(this.id, true);
   }
   setInertiaTensor(inertia) {
-    this.setInertia({ x: inertia.m00, y: inertia.m11, z: inertia.m22 });
+    if (__privateGet(this, _body4).type !== Body.DYNAMIC) return;
+    const { m00: a2, m11: d, m22: f, m01: b2, m02: c2, m12: e } = inertia;
+    const A = d * f - e * e, B = c2 * e - b2 * f, C = b2 * e - c2 * d;
+    const D = a2 * f - c2 * c2, E = b2 * c2 - a2 * e, F = a2 * d - b2 * b2;
+    const det = a2 * A + b2 * B + c2 * C;
+    if (!(a2 > 0 && F > 0 && det > 0 && Number.isFinite(det)) || b2 !== inertia.m10 || c2 !== inertia.m20 || e !== inertia.m21) {
+      throw new RangeError("Expected a symmetric positive-definite inertia tensor.");
+    }
+    this.setInertia({ x: a2, y: d, z: f });
+    if (b2 === 0 && c2 === 0 && e === 0) return;
+    __privateSet(this, _tensor, { ...inertia });
+    const inv = new Mat3([A, B, C, B, D, E, C, E, F].map((v) => v / det));
+    const rotation = new Mat3(), transpose = new Mat3(), product = new Mat3();
+    __privateGet(this, _body4).invInertia.set(A / det, D / det, F / det);
+    __privateGet(this, _body4).updateInertiaWorld = function() {
+      rotation.setRotationFromQuaternion(this.quaternion);
+      rotation.transpose(transpose);
+      rotation.mmult(inv, product);
+      product.mmult(transpose, this.invInertiaWorld);
+    };
+    __privateGet(this, _body4).updateInertiaWorld(true);
   }
   remove() {
     __privateGet(this, _runtime).removeBody(this.id);
   }
   teleport(location, options) {
-    if (options?.rotation) __privateGet(this, _body4).quaternion.copy(toCannonQuaternion(options.rotation));
+    if (options?.rotation) {
+      __privateGet(this, _body4).quaternion.copy(toCannonQuaternion(options.rotation));
+      __privateGet(this, _body4).updateInertiaWorld(true);
+    }
     const centerOfMass = __privateGet(this, _runtime).getBodyLocalCenterOfMass(this.id);
     const worldOffset = new Vec3(centerOfMass.x, centerOfMass.y, centerOfMass.z);
     __privateGet(this, _body4).quaternion.vmult(worldOffset, worldOffset);
@@ -19718,11 +21027,11 @@ var CannonKernelBody = class {
       );
     }
     __privateGet(this, _body4).aabbNeedsUpdate = true;
-    this.wakeUp();
+    __privateGet(this, _runtime).wakeBody(this.id, true);
     this.writeTransform();
   }
   sleep() {
-    if (__privateGet(this, _body4).type === Body.DYNAMIC) __privateGet(this, _body4).sleep();
+    if (__privateGet(this, _body4).type === Body.DYNAMIC) __privateGet(this, _runtime).sleepBody(this.id);
   }
   wakeUp() {
     if (__privateGet(this, _body4).type !== Body.STATIC) __privateGet(this, _runtime).wakeBody(this.id);
@@ -19732,8 +21041,9 @@ var CannonKernelBody = class {
   }
 };
 _body4 = new WeakMap();
+_tensor = new WeakMap();
 _runtime = new WeakMap();
-var _beforeSubstepCallbacks, _bodies, _collisionTagsByShape, _bodyRecords, _blockProperties, _buoyancyForce, _buoyancyPoint, _buoyancyPointVelocity, _buoyancyRelative, _cannonBodies, _handlesByCannonBody, _materialProperties, _materials, _contactMaterials, _contactMaterialIds, _fluidSurfacesByDimension, _activeWorldMeshChunkKeys, _activeWorldMeshChunkReferenceCounts, _worldMeshChunkReferenceCounts, _worldMeshHighPriorityQueue, _worldMeshNormalPriorityQueue, _worldColliderBodies, _indexedWorldSensorsEnabled, _indexedWorldSensorVisitMark, _worldMeshCache, _worldMeshAuditCoordinator, _worldBlockSensorPredicate, _worldColliderLayout, _world, _fixedTimeStep, _angularDamping, _linearDamping, _lastWorldMeshPruneTick, _nextBodyId, _stepCount, _tickSteps, _worldMeshAuditScansThisTick, _worldMeshCacheEnabled, _worldMeshWaitForMissingChunks;
+var _beforeSubstepCallbacks, _bodies, _collisionTagsByShape, _bodyRecords, _blockProperties, _buoyancyForce, _buoyancyPoint, _buoyancyPointVelocity, _buoyancyRelative, _cannonBodies, _handlesByCannonBody, _materialProperties, _materials, _contactMaterials, _contactMaterialIds, _fluidSurfacesByDimension, _activeWorldMeshChunkKeys, _activeWorldMeshChunkReferenceCounts, _worldMeshChunkReferenceCounts, _pendingMeshSignatures, _worldMeshHighPriorityQueue, _worldMeshNormalPriorityQueue, _worldColliderBodies, _indexedWorldSensorsEnabled, _indexedWorldSensorVisitMark, _worldMeshCache, _worldMeshAuditCoordinator, _worldBlockSensorPredicate, _worldColliderLayout, _solver, _paused, _islands, _world, _fixedTimeStep, _angularDamping, _linearDamping, _lastWorldMeshPruneTick, _nextBodyId, _stepCount, _tickSteps, _worldMeshAuditScansThisTick, _worldMeshCacheEnabled, _worldMeshWaitForMissingChunks;
 var CannonKernelRuntime = class {
   constructor(options = {}) {
     this.afterEvents = new CannonKernelAfterEvents();
@@ -19756,6 +21066,9 @@ var CannonKernelRuntime = class {
     __privateAdd(this, _activeWorldMeshChunkKeys, /* @__PURE__ */ new Set());
     __privateAdd(this, _activeWorldMeshChunkReferenceCounts, /* @__PURE__ */ new Map());
     __privateAdd(this, _worldMeshChunkReferenceCounts, /* @__PURE__ */ new Map());
+    // Keep the last known signature until a successful scan. A failed first
+    // scan has no baseline (null), distinct from a known empty chunk ("").
+    __privateAdd(this, _pendingMeshSignatures, /* @__PURE__ */ new Map());
     __privateAdd(this, _worldMeshHighPriorityQueue, /* @__PURE__ */ new Map());
     __privateAdd(this, _worldMeshNormalPriorityQueue, /* @__PURE__ */ new Map());
     __privateAdd(this, _worldColliderBodies, /* @__PURE__ */ new Map());
@@ -19765,7 +21078,10 @@ var CannonKernelRuntime = class {
     __privateAdd(this, _worldMeshAuditCoordinator);
     __privateAdd(this, _worldBlockSensorPredicate);
     __privateAdd(this, _worldColliderLayout, []);
-    __privateAdd(this, _world, new World());
+    __privateAdd(this, _solver, new ContactSolver());
+    __privateAdd(this, _paused, /* @__PURE__ */ new Map());
+    __privateAdd(this, _islands, new SleepIslands((body) => __privateGet(this, _paused).has(body)));
+    __privateAdd(this, _world, new World({ solver: __privateGet(this, _solver) }));
     __privateAdd(this, _fixedTimeStep, DEFAULT_FIXED_TIME_STEP);
     __privateAdd(this, _angularDamping, SABLE_DEFAULT_UNIVERSAL_DRAG);
     __privateAdd(this, _linearDamping, SABLE_DEFAULT_UNIVERSAL_DRAG);
@@ -19776,6 +21092,9 @@ var CannonKernelRuntime = class {
     __privateAdd(this, _worldMeshAuditScansThisTick, 0);
     __privateAdd(this, _worldMeshCacheEnabled, false);
     __privateAdd(this, _worldMeshWaitForMissingChunks, false);
+    __privateGet(this, _world).addEventListener("postStep", () => {
+      if (__privateGet(this, _cannonBodies).size > 1) __privateGet(this, _islands).synchronize(__privateGet(this, _world));
+    });
     this.configure(options);
   }
   get fixedTimeStep() {
@@ -19796,8 +21115,8 @@ var CannonKernelRuntime = class {
     if (!worldMeshCacheEnabled) {
       for (const [id, record] of __privateGet(this, _bodyRecords)) {
         if (!record.worldMeshWaiting) continue;
-        record.worldMeshWaiting = false;
-        __privateGet(this, _cannonBodies).get(id)?.wakeUp();
+        const body = __privateGet(this, _cannonBodies).get(id);
+        if (body) this.resumeBodyFromWorldMeshWait(body, record);
       }
     }
     __privateSet(this, _worldMeshWaitForMissingChunks, options.worldMeshWaitForMissingChunks ?? __privateGet(this, _worldMeshWaitForMissingChunks));
@@ -19812,7 +21131,7 @@ var CannonKernelRuntime = class {
     __privateGet(this, _world).defaultContactMaterial.frictionEquationStiffness = DEFAULT_CONTACT_STIFFNESS;
     __privateGet(this, _world).defaultContactMaterial.frictionEquationRelaxation = DEFAULT_CONTACT_RELAXATION;
     if (!(__privateGet(this, _world).narrowphase instanceof BoxNarrowphase)) {
-      __privateGet(this, _world).narrowphase = new BoxNarrowphase(__privateGet(this, _world));
+      __privateGet(this, _world).narrowphase = new BoxNarrowphase(__privateGet(this, _world), BOX_CONTACT_SLOP);
     }
     __privateGet(this, _world).narrowphase.enableFrictionReduction = false;
     if (!(__privateGet(this, _world).broadphase instanceof AabbSAPBroadphase)) {
@@ -19820,10 +21139,8 @@ var CannonKernelRuntime = class {
       __privateGet(this, _world).broadphase.useBoundingBoxes = true;
     }
     __privateGet(this, _world).broadphase.autoDetectAxis();
-    if (__privateGet(this, _world).solver instanceof GSSolver) {
-      __privateGet(this, _world).solver.iterations = options.solverIterations ?? DEFAULT_SOLVER_ITERATIONS;
-      __privateGet(this, _world).solver.tolerance = DEFAULT_SOLVER_TOLERANCE;
-    }
+    __privateGet(this, _solver).iterations = options.solverIterations ?? DEFAULT_SOLVER_ITERATIONS;
+    __privateGet(this, _solver).tolerance = DEFAULT_SOLVER_TOLERANCE;
     __privateSet(this, _linearDamping, options.linearDamping ?? __privateGet(this, _linearDamping));
     __privateSet(this, _angularDamping, options.angularDamping ?? __privateGet(this, _angularDamping));
     for (const body of __privateGet(this, _world).bodies) {
@@ -19869,7 +21186,7 @@ var CannonKernelRuntime = class {
     });
     for (const shapeDefinition of collider.shapes) {
       const shape = createCannonShape(shapeDefinition.primitive);
-      shape.material = material;
+      shape.material = this.getShapeMaterial(shapeDefinition, material);
       shape.collisionResponse = shapeDefinition.collisionResponse !== false;
       if (shapeDefinition.collisionTag !== void 0) {
         __privateGet(this, _collisionTagsByShape).set(shape, shapeDefinition.collisionTag);
@@ -19908,6 +21225,14 @@ var CannonKernelRuntime = class {
     updateDynamicBodyMassProperties(body);
     __privateGet(this, _world).addBody(body);
     const handle = new CannonKernelBody(id, this, body, options.name);
+    if (body.type === Body.DYNAMIC) {
+      body.addEventListener("wakeup", () => {
+        __privateGet(this, _solver).invalidate(body);
+        const record = __privateGet(this, _bodyRecords).get(id);
+        if (record?.worldMeshWaiting) this.pauseBodyForWorldMesh(body, record);
+        else __privateGet(this, _islands).wakePartners(body);
+      });
+    }
     __privateGet(this, _bodies).set(id, handle);
     __privateGet(this, _cannonBodies).set(id, body);
     __privateGet(this, _handlesByCannonBody).set(body, handle);
@@ -19921,6 +21246,7 @@ var CannonKernelRuntime = class {
       ),
       buoyancyVolume: totalBuoyancyVolume(buoyancyPoints),
       collider,
+      terrainScanShapes: getTerrainScanShapes(collider),
       colliderLocalCenter: { ...collider.localCenter },
       dimension,
       entity,
@@ -19966,9 +21292,9 @@ var CannonKernelRuntime = class {
   getStats() {
     let activeBodyCount = 0;
     let sleepingBodyCount = 0;
-    for (const body of __privateGet(this, _world).bodies) {
+    for (const [id, body] of __privateGet(this, _cannonBodies)) {
       if (body.type !== Body.DYNAMIC) continue;
-      const waiting = __privateGet(this, _bodyRecords).get(body.id)?.worldMeshWaiting === true;
+      const waiting = this.isBodyWorldMeshWaiting(id);
       if (body.sleepState === Body.SLEEPING && !waiting) sleepingBodyCount++;
       else activeBodyCount++;
     }
@@ -19987,33 +21313,41 @@ var CannonKernelRuntime = class {
   isBodyWorldMeshWaiting(id) {
     return __privateGet(this, _bodyRecords).get(id)?.worldMeshWaiting === true;
   }
-  wakeBody(id) {
+  sleepBody(id) {
+    const body = __privateGet(this, _cannonBodies).get(id);
+    if (!body || body.type !== Body.DYNAMIC || __privateGet(this, _paused).has(body)) return;
+    body.sleep();
+    const narrowphase = __privateGet(this, _world).narrowphase;
+    for (const other of __privateGet(this, _cannonBodies).values()) {
+      if (other !== body && other.type === Body.DYNAMIC && other.sleepState === Body.SLEEPING && !__privateGet(this, _paused).has(other) && narrowphase.hasRestoredContact(body, other)) {
+        __privateGet(this, _islands).linkSleeping(body, other);
+      }
+    }
+  }
+  wakeBody(id, invalidateContacts = false) {
     const body = __privateGet(this, _cannonBodies).get(id);
     const record = __privateGet(this, _bodyRecords).get(id);
-    if (!body || body.type === Body.STATIC || record?.worldMeshWaiting) return;
+    if (!body) return;
+    if (invalidateContacts) __privateGet(this, _solver).invalidate(body);
+    if (body.type === Body.STATIC || record?.worldMeshWaiting) return;
     body.wakeUp();
   }
   pauseBodyForWorldMesh(body, record) {
-    if (!record.worldMeshWaiting) {
-      const velocity = body.velocity.clone();
-      const angularVelocity = body.angularVelocity.clone();
-      body.sleep();
-      body.velocity.copy(velocity);
-      body.angularVelocity.copy(angularVelocity);
+    let saved = __privateGet(this, _paused).get(body);
+    if (!saved) {
+      saved = { linear: new Vec3(), angular: new Vec3() };
+      __privateGet(this, _paused).set(body, saved);
       record.worldMeshWaiting = true;
-    } else if (body.sleepState !== Body.SLEEPING) {
-      const velocity = body.velocity.clone();
-      const angularVelocity = body.angularVelocity.clone();
-      body.sleep();
-      body.velocity.copy(velocity);
-      body.angularVelocity.copy(angularVelocity);
     }
+    body.sleepState = Body.SLEEPING;
+    body.wakeUpAfterNarrowphase = false;
     body.force.setZero();
     body.torque.setZero();
   }
   resumeBodyFromWorldMeshWait(body, record) {
     if (!record.worldMeshWaiting) return;
     record.worldMeshWaiting = false;
+    __privateGet(this, _paused).delete(body);
     body.aabbNeedsUpdate = true;
     body.wakeUp();
   }
@@ -20096,7 +21430,7 @@ var CannonKernelRuntime = class {
     for (const shape of [...body.shapes]) body.removeShape(shape);
     for (const shapeDefinition of collider.shapes) {
       const shape = createCannonShape(shapeDefinition.primitive);
-      shape.material = body.material;
+      shape.material = this.getShapeMaterial(shapeDefinition, body.material);
       shape.collisionResponse = shapeDefinition.collisionResponse !== false;
       if (shapeDefinition.collisionTag !== void 0) {
         __privateGet(this, _collisionTagsByShape).set(shape, shapeDefinition.collisionTag);
@@ -20112,12 +21446,13 @@ var CannonKernelRuntime = class {
       );
     }
     record.collider = collider;
+    record.terrainScanShapes = getTerrainScanShapes(collider);
     record.colliderLocalCenter = { ...collider.localCenter };
     record.halfExtents = { ...collider.boundingHalfExtents };
     record.indexedWorldSensorShapes = getIndexedWorldSensorShapes(collider);
     updateDynamicBodyMassProperties(body);
     body.aabbNeedsUpdate = true;
-    this.wakeBody(id);
+    this.wakeBody(id, true);
   }
   setBodyColliderIncrementally(id, colliderDefinition) {
     const body = __privateGet(this, _cannonBodies).get(id);
@@ -20157,7 +21492,7 @@ var CannonKernelRuntime = class {
         continue;
       }
       const shape = createCannonShape(definition.primitive);
-      shape.material = body.material;
+      shape.material = this.getShapeMaterial(definition, body.material);
       shape.collisionResponse = definition.collisionResponse !== false;
       if (definition.collisionTag !== void 0) {
         __privateGet(this, _collisionTagsByShape).set(shape, definition.collisionTag);
@@ -20182,13 +21517,14 @@ var CannonKernelRuntime = class {
     body.shapeOffsets.splice(0, body.shapeOffsets.length, ...nextOffsets);
     body.shapeOrientations.splice(0, body.shapeOrientations.length, ...nextOrientations);
     record.collider = { ...collider, shapes: nextDefinitions };
+    record.terrainScanShapes = getTerrainScanShapes(record.collider);
     record.colliderLocalCenter = { ...collider.localCenter };
     record.halfExtents = { ...collider.boundingHalfExtents };
     record.indexedWorldSensorShapes = getIndexedWorldSensorShapes(record.collider);
     updateDynamicBodyMassProperties(body);
     body.updateBoundingRadius();
     body.aabbNeedsUpdate = true;
-    this.wakeBody(id);
+    this.wakeBody(id, true);
   }
   setBodyEnvironmentCollider(id, colliderDefinition) {
     const record = __privateGet(this, _bodyRecords).get(id);
@@ -20330,6 +21666,8 @@ var CannonKernelRuntime = class {
     const record = __privateGet(this, _bodyRecords).get(id);
     if (record) this.clearBodyWorldMeshReferences(record);
     if (body) {
+      __privateGet(this, _paused).delete(body);
+      __privateGet(this, _islands).wakePartners(body);
       const sleepingContacts = /* @__PURE__ */ new Set();
       for (const contact of __privateGet(this, _world).contacts) {
         if (!contact.enabled) continue;
@@ -20402,10 +21740,11 @@ var CannonKernelRuntime = class {
     if (shouldStepWorld) {
       for (let index = 0; index < __privateGet(this, _tickSteps); index++) {
         for (const callback of __privateGet(this, _beforeSubstepCallbacks)) callback();
-        this.applyGravityScaleForces();
-        this.applyBuoyancyForces();
+        this.applyBodyForces();
         if (__privateGet(this, _indexedWorldSensorsEnabled)) this.captureIndexedWorldSensorSweepStarts();
-        __privateGet(this, _world).step(__privateGet(this, _fixedTimeStep), void 0, 1);
+        if (__privateGet(this, _paused).size) this.stepWithPausedBodies();
+        else __privateGet(this, _world).step(__privateGet(this, _fixedTimeStep), void 0, 1);
+        __privateGet(this, _world).narrowphase.limitImpactPenetration();
         if (__privateGet(this, _indexedWorldSensorsEnabled)) this.emitIndexedWorldSensorCollisions();
       }
     }
@@ -20417,6 +21756,21 @@ var CannonKernelRuntime = class {
       runtime: this
     });
   }
+  stepWithPausedBodies() {
+    for (const [body, saved] of __privateGet(this, _paused)) {
+      saved.linear.copy(body.velocity);
+      saved.angular.copy(body.angularVelocity);
+      body.sleep();
+    }
+    try {
+      __privateGet(this, _world).step(__privateGet(this, _fixedTimeStep), void 0, 1);
+    } finally {
+      for (const [body, saved] of __privateGet(this, _paused)) {
+        body.velocity.copy(saved.linear);
+        body.angularVelocity.copy(saved.angular);
+      }
+    }
+  }
   hasAwakeDynamicBody() {
     for (const body of __privateGet(this, _cannonBodies).values()) {
       if (body.type === Body.DYNAMIC && body.sleepState !== Body.SLEEPING) return true;
@@ -20427,6 +21781,7 @@ var CannonKernelRuntime = class {
     if (__privateGet(this, _worldColliderLayout).length > 0) return true;
     if (__privateGet(this, _worldMeshCacheEnabled)) {
       if (__privateGet(this, _activeWorldMeshChunkKeys).size > 0) return true;
+      if (__privateGet(this, _pendingMeshSignatures).size > 0 && __privateGet(this, _stepCount) % WORLD_BLOCK_SLEEP_ENVIRONMENT_SCAN_INTERVAL_TICKS === 0) return true;
       if (__privateGet(this, _worldMeshHighPriorityQueue).size > 0 || __privateGet(this, _worldMeshNormalPriorityQueue).size > 0) return true;
       const audit = __privateGet(this, _worldMeshAuditCoordinator);
       if (audit && audit.targetDimensionId !== void 0 && audit.targetChunkKey !== void 0 && audit.currentTick - audit.lastAuditTick >= WORLD_MESH_CACHE_AUDIT_INTERVAL_TICKS && __privateGet(this, _worldMeshCache)?.has(audit.targetChunkKey)) return true;
@@ -20508,7 +21863,7 @@ var CannonKernelRuntime = class {
       body: handle,
       collisionTag: __privateGet(this, _collisionTagsByShape).get(ownShape),
       currentTick: __privateGet(this, _stepCount) + 1,
-      impactSpeed: Math.abs(contact.getImpactVelocityAlongNormal()),
+      impactSpeed: Math.max(0, contact.getImpactVelocityAlongNormal()),
       normal: {
         x: contact.ni.x * normalScale,
         y: contact.ni.y * normalScale,
@@ -20632,9 +21987,7 @@ var CannonKernelRuntime = class {
                   };
                   (hits ?? (hits = [])).push({
                     collisionTag: shape.collisionTag,
-                    impactSpeed: Math.abs(
-                      pointVelocityX * contact.normalX + pointVelocityY * contact.normalY + pointVelocityZ * contact.normalZ
-                    ),
+                    impactSpeed: Math.max(0, -(pointVelocityX * contact.normalX + pointVelocityY * contact.normalY + pointVelocityZ * contact.normalZ)),
                     normal: {
                       x: contact.normalX,
                       y: contact.normalY,
@@ -20671,6 +22024,11 @@ var CannonKernelRuntime = class {
       if (!handle.isValid) return;
     }
   }
+  getShapeMaterial(shape, fallback) {
+    if (!shape.blockMaterialTypeId) return fallback;
+    const properties = __privateGet(this, _blockProperties).get(shape.blockMaterialTypeId);
+    return properties ? this.getOrCreateMaterial(getWorldBlockMaterialIdFromProperties(properties)) : fallback;
+  }
   getOrCreateMaterial(materialId) {
     let material = __privateGet(this, _materials).get(materialId);
     if (!material) {
@@ -20679,20 +22037,16 @@ var CannonKernelRuntime = class {
     }
     return material;
   }
-  applyGravityScaleForces() {
-    for (const [id, body] of __privateGet(this, _cannonBodies)) {
-      const record = __privateGet(this, _bodyRecords).get(id);
-      if (!record || body.type !== Body.DYNAMIC || record.gravityScale === 1) continue;
-      const scale2 = record.gravityScale - 1;
-      body.force.x += body.mass * __privateGet(this, _world).gravity.x * scale2;
-      body.force.y += body.mass * __privateGet(this, _world).gravity.y * scale2;
-      body.force.z += body.mass * __privateGet(this, _world).gravity.z * scale2;
-    }
-  }
-  applyBuoyancyForces() {
+  applyBodyForces() {
     for (const [id, body] of __privateGet(this, _cannonBodies)) {
       const record = __privateGet(this, _bodyRecords).get(id);
       if (!record || body.type !== Body.DYNAMIC || body.sleepState === Body.SLEEPING) continue;
+      const scale2 = record.gravityScale - 1;
+      if (scale2 !== 0) {
+        body.force.x += body.mass * __privateGet(this, _world).gravity.x * scale2;
+        body.force.y += body.mass * __privateGet(this, _world).gravity.y * scale2;
+        body.force.z += body.mass * __privateGet(this, _world).gravity.z * scale2;
+      }
       if (record.buoyancyPoints.length === 0) {
         clearActiveBodyFluidState(record);
         continue;
@@ -20887,6 +22241,7 @@ var CannonKernelRuntime = class {
     __privateGet(this, _activeWorldMeshChunkKeys).clear();
     __privateGet(this, _activeWorldMeshChunkReferenceCounts).clear();
     __privateGet(this, _worldMeshChunkReferenceCounts).clear();
+    __privateGet(this, _pendingMeshSignatures).clear();
     __privateGet(this, _worldMeshHighPriorityQueue).clear();
     __privateGet(this, _worldMeshNormalPriorityQueue).clear();
     __privateSet(this, _indexedWorldSensorsEnabled, false);
@@ -21156,7 +22511,7 @@ var CannonKernelRuntime = class {
     }
     __privateGet(this, _fluidSurfacesByDimension).clear();
     const clustersByDimension = /* @__PURE__ */ new Map();
-    const fluidSampleLocationsByBody = /* @__PURE__ */ new Map();
+    const activeScans = /* @__PURE__ */ new Map();
     for (const [id, body] of __privateGet(this, _cannonBodies)) {
       const record = __privateGet(this, _bodyRecords).get(id);
       if (!record || body.type !== Body.DYNAMIC) continue;
@@ -21164,13 +22519,13 @@ var CannonKernelRuntime = class {
         body.force.setZero();
         body.torque.setZero();
         body.updateAABB();
-        const waitingBounds = getPredictedWorldMeshBounds(
+        const waitingRegion = getPredictedWorldMeshRegion(
           body,
           record,
           __privateGet(this, _fixedTimeStep),
           __privateGet(this, _tickSteps)
         );
-        this.updateBodyWorldMeshRegion(record, waitingBounds, true);
+        this.updateBodyWorldMeshRegion(record, waitingRegion, true);
         if (this.bodyHasMissingWorldMeshChunks(record) && __privateGet(this, _worldMeshWaitForMissingChunks)) {
           this.pauseBodyForWorldMesh(body, record);
           continue;
@@ -21182,38 +22537,12 @@ var CannonKernelRuntime = class {
         this.updateBodyWorldFluidMeshRegion(record, EMPTY_WORLD_MESH_CHUNKS);
         this.updateBodyWorldMeshRegion(
           record,
-          getSleepingEnvironmentScanCluster(body, record).bounds,
+          getSleepingEnvironmentScanCluster(body, record),
           false
         );
         continue;
       }
-      record.sleepEnvironmentSignature = void 0;
-      body.updateAABB();
-      const predictedBounds = getPredictedWorldMeshBounds(
-        body,
-        record,
-        __privateGet(this, _fixedTimeStep),
-        __privateGet(this, _tickSteps)
-      );
-      this.updateBodyWorldMeshRegion(record, predictedBounds, true);
-      const fluidSampleLocations = this.getBodyFluidSampleLocations(body, record);
-      fluidSampleLocationsByBody.set(id, fluidSampleLocations);
-      const fluidRequests = /* @__PURE__ */ new Map();
-      for (const location of fluidSampleLocations) {
-        const request = worldMeshChunkRequest(record.dimension, location);
-        fluidRequests.set(worldMeshChunkRequestKey(request), request);
-      }
-      this.updateBodyWorldFluidMeshRegion(record, fluidRequests);
-      if (this.bodyHasMissingWorldMeshChunks(record)) {
-        addPredictedShapeScanClusters(
-          clustersByDimension,
-          record.dimension,
-          body,
-          record,
-          __privateGet(this, _fixedTimeStep),
-          __privateGet(this, _tickSteps)
-        );
-      }
+      activeScans.set(id, this.prepareActiveMesh(body, record));
     }
     this.processWorldMeshBuildQueues();
     if (!this.hasPendingWorldMeshBuilds()) {
@@ -21221,18 +22550,34 @@ var CannonKernelRuntime = class {
     }
     for (const [id, body] of __privateGet(this, _cannonBodies)) {
       const record = __privateGet(this, _bodyRecords).get(id);
-      if (!record || body.type !== Body.DYNAMIC || !record.worldMeshWaiting) continue;
-      if (this.bodyHasMissingWorldMeshChunks(record) && __privateGet(this, _worldMeshWaitForMissingChunks)) {
+      if (!record || body.type !== Body.DYNAMIC) continue;
+      if (record.worldMeshWaiting) {
+        if (__privateGet(this, _worldMeshWaitForMissingChunks) && this.bodyHasMissingWorldMeshChunks(record)) {
+          this.pauseBodyForWorldMesh(body, record);
+          continue;
+        }
+        this.resumeBodyFromWorldMeshWait(body, record);
+      } else if (body.sleepState === Body.SLEEPING) {
+        continue;
+      }
+      let scan = activeScans.get(id);
+      if (!scan) {
+        scan = this.prepareActiveMesh(body, record);
+        activeScans.set(id, scan);
+      }
+      if (!this.bodyHasMissingWorldMeshChunks(record)) continue;
+      if (__privateGet(this, _worldMeshWaitForMissingChunks)) {
         this.pauseBodyForWorldMesh(body, record);
       } else {
-        this.resumeBodyFromWorldMeshWait(body, record);
-      }
-    }
-    if (__privateGet(this, _worldMeshWaitForMissingChunks)) {
-      for (const [id, body] of __privateGet(this, _cannonBodies)) {
-        const record = __privateGet(this, _bodyRecords).get(id);
-        if (!record || body.type !== Body.DYNAMIC || record.worldMeshWaiting || !this.bodyHasMissingWorldMeshChunks(record)) continue;
-        this.pauseBodyForWorldMesh(body, record);
+        addPredictedShapeScanClusters(
+          clustersByDimension,
+          record.dimension,
+          body,
+          record,
+          __privateGet(this, _fixedTimeStep),
+          __privateGet(this, _tickSteps),
+          scan.region
+        );
       }
     }
     const fullyScannedCoverageByDimension = /* @__PURE__ */ new Map();
@@ -21243,7 +22588,6 @@ var CannonKernelRuntime = class {
       const coverages = [];
       fullyScannedCoverageByDimension.set(dimension, coverages);
       const missingClusters = getMissingWorldMeshScanClusters(dimension, clusters, cache);
-      if (__privateGet(this, _worldMeshWaitForMissingChunks)) continue;
       for (const cluster of missingClusters) {
         const scan = scanWorldSolidBlocks(
           dimension,
@@ -21306,7 +22650,7 @@ var CannonKernelRuntime = class {
         queried = /* @__PURE__ */ new Set();
         buoyancyQueriesByDimension.set(record.dimension, queried);
       }
-      for (const location of fluidSampleLocationsByBody.get(id) ?? []) {
+      for (const location of activeScans.get(id)?.locations ?? []) {
         const key = `${location.x},${location.y},${location.z}`;
         if (fluidSurfaces.has(key) || queried.has(key)) continue;
         queried.add(key);
@@ -21329,6 +22673,20 @@ var CannonKernelRuntime = class {
       }
     }
   }
+  prepareActiveMesh(body, record) {
+    record.sleepEnvironmentSignature = void 0;
+    body.updateAABB();
+    const region = getPredictedWorldMeshRegion(body, record, __privateGet(this, _fixedTimeStep), __privateGet(this, _tickSteps));
+    this.updateBodyWorldMeshRegion(record, region, true);
+    const locations = this.getBodyFluidSampleLocations(body, record);
+    const requests = /* @__PURE__ */ new Map();
+    for (const location of locations) {
+      const request = worldMeshChunkRequest(record.dimension, location);
+      requests.set(worldMeshChunkRequestKey(request), request);
+    }
+    this.updateBodyWorldFluidMeshRegion(record, requests);
+    return { region, locations };
+  }
   getBodyFluidSampleLocations(body, record) {
     if (record.buoyancyPoints.length === 0) return [];
     const locations = /* @__PURE__ */ new Map();
@@ -21350,11 +22708,12 @@ var CannonKernelRuntime = class {
     }
     return [...locations.values()];
   }
-  updateBodyWorldMeshRegion(record, bounds, active) {
-    const signature = worldMeshChunkRegionSignature(bounds);
+  updateBodyWorldMeshRegion(record, { bounds, members }, active) {
+    const mask = worldMeshChunkMask(bounds, members);
+    const signature = worldMeshChunkRegionSignature(bounds, mask);
     if (record.worldMeshRegionSignature !== signature) {
       const previous = record.worldMeshChunks ?? EMPTY_WORLD_MESH_CHUNKS;
-      const nextRequests = getWorldMeshChunkRequests(record.dimension, bounds);
+      const nextRequests = getWorldMeshChunkRequests(record.dimension, bounds, mask);
       const next = /* @__PURE__ */ new Map();
       for (const request of nextRequests) next.set(worldMeshChunkRequestKey(request), request);
       const nextMap = next.size === 0 ? EMPTY_WORLD_MESH_CHUNKS : next;
@@ -21442,6 +22801,7 @@ var CannonKernelRuntime = class {
       return;
     }
     __privateGet(this, _worldMeshChunkReferenceCounts).delete(key);
+    __privateGet(this, _pendingMeshSignatures).delete(key);
     __privateGet(this, _worldMeshHighPriorityQueue).delete(key);
     __privateGet(this, _worldMeshNormalPriorityQueue).delete(key);
     const chunk = __privateGet(this, _worldMeshCache)?.get(key);
@@ -21513,6 +22873,13 @@ var CannonKernelRuntime = class {
         if ((__privateGet(this, _activeWorldMeshChunkReferenceCounts).get(key) ?? 0) > 0) {
           this.attachWorldMeshChunk(key, chunk);
         }
+        const previous = __privateGet(this, _pendingMeshSignatures).get(key);
+        if (previous !== void 0) {
+          __privateGet(this, _pendingMeshSignatures).delete(key);
+          if (previous !== null) this.wakeChangedMeshSleepers(key, previous, chunk);
+        }
+      } else if (__privateGet(this, _worldMeshChunkReferenceCounts).has(key) && !__privateGet(this, _pendingMeshSignatures).has(key)) {
+        __privateGet(this, _pendingMeshSignatures).set(key, null);
       }
       built++;
       if (built >= budget) break;
@@ -21628,6 +22995,11 @@ var CannonKernelRuntime = class {
     if (!candidate || candidate.dimension.id !== coordinator.targetDimensionId || __privateGet(this, _stepCount) - candidate.lastAuditedTick < WORLD_MESH_CACHE_AUDIT_MIN_AGE_TICKS) return;
     const candidateKey = targetKey;
     __privateSet(this, _worldMeshAuditScansThisTick, 1);
+    if (!candidate.signature && isWorldScanEmpty(candidate.dimension, candidate.bounds)) {
+      coordinator.lastAuditTick = coordinator.currentTick;
+      candidate.lastAuditedTick = __privateGet(this, _stepCount);
+      return;
+    }
     const scanned = scanWorldMeshChunk(
       candidate.dimension,
       candidate.bounds.minX,
@@ -21650,7 +23022,7 @@ var CannonKernelRuntime = class {
     if ((__privateGet(this, _activeWorldMeshChunkReferenceCounts).get(candidateKey) ?? 0) > 0) {
       this.attachWorldMeshChunk(candidateKey, scanned);
     }
-    this.wakeBodiesUsingWorldMeshChunk(candidateKey);
+    this.wakeChangedMeshSleepers(candidateKey, candidate.signature, scanned);
   }
   findWorldMeshAuditCandidate(referencedKeys, context) {
     const cache = __privateGet(this, _worldMeshCache);
@@ -21722,22 +23094,26 @@ var CannonKernelRuntime = class {
     }
     cache.delete(key);
     __privateGet(this, _worldMeshNormalPriorityQueue).delete(key);
-    const referenced = this.wakeBodiesUsingWorldMeshChunk(key);
-    if (referenced) this.queueWorldMeshChunk(request, true);
+    if (__privateGet(this, _worldMeshChunkReferenceCounts).has(key)) {
+      if (chunk) __privateGet(this, _pendingMeshSignatures).set(key, chunk.signature);
+      this.queueWorldMeshChunk(request, true);
+    }
     if (__privateGet(this, _worldColliderBodies).size > 0) {
       this.clearWorldBlockColliders();
       __privateSet(this, _worldColliderLayout, []);
     }
   }
-  wakeBodiesUsingWorldMeshChunk(key) {
-    let referenced = false;
+  wakeChangedMeshSleepers(key, previous, chunk) {
+    if (previous === chunk.signature) return;
+    let changes;
     for (const [id, record] of __privateGet(this, _bodyRecords)) {
-      if (!record.worldMeshChunks?.has(key) && !record.worldFluidMeshChunks?.has(key)) continue;
-      referenced = true;
-      record.sleepEnvironmentSignature = void 0;
-      if (!record.worldMeshWaiting) this.wakeBody(id);
+      if (record.worldMeshWaiting || !record.worldMeshChunks?.has(key)) continue;
+      const body = __privateGet(this, _cannonBodies).get(id);
+      if (!body || body.sleepState !== Body.SLEEPING) continue;
+      changes ?? (changes = changedWorldMeshCells(previous, chunk));
+      if (!changes.length) return;
+      if (sleepingBodyTouchesChanges(body, record, changes)) this.wakeBody(id);
     }
-    return referenced;
   }
   pruneWorldMeshCache() {
     const cache = __privateGet(this, _worldMeshCache);
@@ -21770,6 +23146,7 @@ _fluidSurfacesByDimension = new WeakMap();
 _activeWorldMeshChunkKeys = new WeakMap();
 _activeWorldMeshChunkReferenceCounts = new WeakMap();
 _worldMeshChunkReferenceCounts = new WeakMap();
+_pendingMeshSignatures = new WeakMap();
 _worldMeshHighPriorityQueue = new WeakMap();
 _worldMeshNormalPriorityQueue = new WeakMap();
 _worldColliderBodies = new WeakMap();
@@ -21779,6 +23156,9 @@ _worldMeshCache = new WeakMap();
 _worldMeshAuditCoordinator = new WeakMap();
 _worldBlockSensorPredicate = new WeakMap();
 _worldColliderLayout = new WeakMap();
+_solver = new WeakMap();
+_paused = new WeakMap();
+_islands = new WeakMap();
 _world = new WeakMap();
 _fixedTimeStep = new WeakMap();
 _angularDamping = new WeakMap();
@@ -21831,18 +23211,47 @@ function updateDynamicBodyMassProperties(body) {
 function makeContactMaterialKey(left, right) {
   return left < right ? `${left}:${right}` : `${right}:${left}`;
 }
+function getTerrainScanShapes(collider) {
+  const size = WORLD_MESH_CACHE_CHUNK_SIZE;
+  let parts;
+  for (let i = 0; i < collider.shapes.length; i++) {
+    const shape = collider.shapes[i];
+    const { localBoundsMin: min, localBoundsMax: max } = shape;
+    const dx = max.x - min.x, dy = max.y - min.y, dz = max.z - min.z;
+    const length2 = Math.max(dx, dy, dz);
+    if (length2 < 2 * size || dx + dy + dz - length2 > size) {
+      parts?.push(shape);
+      continue;
+    }
+    parts ?? (parts = collider.shapes.slice(0, i));
+    const axis = dx === length2 ? "x" : dy === length2 ? "y" : "z";
+    const count = Math.min(16, Math.ceil(length2 / size));
+    for (let n = 0; n < count; n++) {
+      const start = n === 0 ? min[axis] : min[axis] + length2 * n / count;
+      const end = n + 1 === count ? max[axis] : min[axis] + length2 * (n + 1) / count;
+      parts.push({
+        localBoundsMin: { ...min, [axis]: start },
+        localBoundsMax: { ...max, [axis]: end }
+      });
+    }
+  }
+  return parts ?? collider.shapes;
+}
 function getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps) {
-  const marginX = getVelocityMargin(body.velocity.x, fixedTimeStep, tickSteps);
-  const marginY = getVelocityMargin(body.velocity.y, fixedTimeStep, tickSteps);
-  const marginZ = getVelocityMargin(body.velocity.z, fixedTimeStep, tickSteps);
   const time = fixedTimeStep * tickSteps;
+  const minMarginX = getVelocityMargin(-body.velocity.x * time);
+  const minMarginY = getVelocityMargin(-body.velocity.y * time);
+  const minMarginZ = getVelocityMargin(-body.velocity.z * time);
+  const maxMarginX = getVelocityMargin(body.velocity.x * time);
+  const maxMarginY = getVelocityMargin(body.velocity.y * time);
+  const maxMarginZ = getVelocityMargin(body.velocity.z * time);
   const angularTravel = Math.hypot(
     body.angularVelocity.x,
     body.angularVelocity.y,
     body.angularVelocity.z
   ) * time;
   const predictedRotation = angularTravel > 1e-12 && angularTravel < Math.PI ? predictBodyRotation(body.quaternion, body.angularVelocity, time, angularTravel) : void 0;
-  return record.collider.shapes.map((shape) => {
+  return record.terrainScanShapes.map((shape) => {
     const minX = shape.localBoundsMin.x - record.localCenterOfMass.x;
     const minY = shape.localBoundsMin.y - record.localCenterOfMass.y;
     const minZ = shape.localBoundsMin.z - record.localCenterOfMass.z;
@@ -21904,12 +23313,12 @@ function getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps) {
       sweptMaxZ = Math.max(currentBounds.max.z, predictedBounds.max.z) + sagitta;
     }
     return {
-      maxX: Math.floor(sweptMaxX + marginX),
-      maxY: Math.floor(sweptMaxY + marginY),
-      maxZ: Math.floor(sweptMaxZ + marginZ),
-      minX: Math.floor(sweptMinX - marginX),
-      minY: Math.floor(sweptMinY - marginY),
-      minZ: Math.floor(sweptMinZ - marginZ)
+      maxX: Math.floor(sweptMaxX + maxMarginX),
+      maxY: Math.floor(sweptMaxY + maxMarginY),
+      maxZ: Math.floor(sweptMaxZ + maxMarginZ),
+      minX: Math.floor(sweptMinX - minMarginX),
+      minY: Math.floor(sweptMinY - minMarginY),
+      minZ: Math.floor(sweptMinZ - minMarginZ)
     };
   });
 }
@@ -21937,7 +23346,7 @@ function getShadowScanShapes(body, record, fixedTimeStep, tickSteps) {
   const localHalfX = 0.5 * (Math.abs(rotation00) + Math.abs(rotation10) + Math.abs(rotation20));
   const localHalfY = 0.5 * (Math.abs(rotation01) + Math.abs(rotation11) + Math.abs(rotation21));
   const localHalfZ = 0.5 * (Math.abs(rotation02) + Math.abs(rotation12) + Math.abs(rotation22));
-  return record.collider.shapes.map((shape) => {
+  return record.terrainScanShapes.map((shape) => {
     const minX = shape.localBoundsMin.x - record.localCenterOfMass.x;
     const minY = shape.localBoundsMin.y - record.localCenterOfMass.y;
     const minZ = shape.localBoundsMin.z - record.localCenterOfMass.z;
@@ -21977,24 +23386,21 @@ function getShadowScanShapes(body, record, fixedTimeStep, tickSteps) {
   });
 }
 function getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps) {
-  const marginX = getVelocityMargin(body.velocity.x, fixedTimeStep, tickSteps);
-  const marginY = getVelocityMargin(body.velocity.y, fixedTimeStep, tickSteps);
-  const marginZ = getVelocityMargin(body.velocity.z, fixedTimeStep, tickSteps);
+  const time = fixedTimeStep * tickSteps;
   return {
-    maxX: Math.floor(body.aabb.upperBound.x + marginX),
-    maxY: Math.floor(body.aabb.upperBound.y + marginY),
-    maxZ: Math.floor(body.aabb.upperBound.z + marginZ),
-    minX: Math.floor(body.aabb.lowerBound.x - marginX),
-    minY: Math.floor(body.aabb.lowerBound.y - marginY),
-    minZ: Math.floor(body.aabb.lowerBound.z - marginZ)
+    maxX: Math.floor(body.aabb.upperBound.x + getVelocityMargin(body.velocity.x * time)),
+    maxY: Math.floor(body.aabb.upperBound.y + getVelocityMargin(body.velocity.y * time)),
+    maxZ: Math.floor(body.aabb.upperBound.z + getVelocityMargin(body.velocity.z * time)),
+    minX: Math.floor(body.aabb.lowerBound.x - getVelocityMargin(-body.velocity.x * time)),
+    minY: Math.floor(body.aabb.lowerBound.y - getVelocityMargin(-body.velocity.y * time)),
+    minZ: Math.floor(body.aabb.lowerBound.z - getVelocityMargin(-body.velocity.z * time))
   };
 }
-function getPredictedWorldMeshBounds(body, record, fixedTimeStep, tickSteps) {
-  const shapeBounds = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
-  if (shapeBounds.length === 0) {
-    return getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
-  }
-  return shapeBounds.slice(1).reduce(mergeIntegerBounds, shapeBounds[0]);
+function getPredictedWorldMeshRegion(body, record, fixedTimeStep, tickSteps) {
+  const members = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
+  if (!members.length) members.push(getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps));
+  const bounds = members.slice(1).reduce(mergeIntegerBounds, members[0]);
+  return { bounds, members };
 }
 function cannonAabbToPhysicsAabb(body) {
   return {
@@ -22010,22 +23416,52 @@ function cannonAabbToPhysicsAabb(body) {
     }
   };
 }
+function getShapeWorldBounds(body, record, shape) {
+  return transformAxisAlignedBounds(
+    shape.localBoundsMin.x - record.localCenterOfMass.x,
+    shape.localBoundsMin.y - record.localCenterOfMass.y,
+    shape.localBoundsMin.z - record.localCenterOfMass.z,
+    shape.localBoundsMax.x - record.localCenterOfMass.x,
+    shape.localBoundsMax.y - record.localCenterOfMass.y,
+    shape.localBoundsMax.z - record.localCenterOfMass.z,
+    body.quaternion,
+    body.position
+  );
+}
+function sleepingBodyTouchesChanges(body, record, changes) {
+  const margin = SLEEP_CONTACT_MARGIN;
+  for (const shape of record.environmentCollider.shapes) {
+    const { min, max } = getShapeWorldBounds(body, record, shape);
+    let axes;
+    for (const cell of changes) {
+      if (cell.x > max.x + margin || cell.x + 1 < min.x - margin || cell.y > max.y + margin || cell.y + cell.height < min.y - margin || cell.z > max.z + margin || cell.z + 1 < min.z - margin) continue;
+      axes ?? (axes = prepareOrientedBoxAabbSatAxes(
+        quaternionRotationMatrix(body.quaternion),
+        (shape.localBoundsMax.x - shape.localBoundsMin.x) / 2,
+        (shape.localBoundsMax.y - shape.localBoundsMin.y) / 2,
+        (shape.localBoundsMax.z - shape.localBoundsMin.z) / 2
+      ));
+      if (findOrientedBoxAabbContactNormal(
+        axes,
+        (min.x + max.x) / 2 - (cell.x + 0.5),
+        (min.y + max.y) / 2 - (cell.y + cell.height / 2),
+        (min.z + max.z) / 2 - (cell.z + 0.5),
+        0.5,
+        cell.height / 2,
+        0.5,
+        margin
+      )) return true;
+    }
+  }
+  return false;
+}
 function getColliderWorldAabb(body, record, collider) {
   const result = {
     max: { x: Number.NEGATIVE_INFINITY, y: Number.NEGATIVE_INFINITY, z: Number.NEGATIVE_INFINITY },
     min: { x: Number.POSITIVE_INFINITY, y: Number.POSITIVE_INFINITY, z: Number.POSITIVE_INFINITY }
   };
   for (const shape of collider.shapes) {
-    const transformed = transformAxisAlignedBounds(
-      shape.localBoundsMin.x - record.localCenterOfMass.x,
-      shape.localBoundsMin.y - record.localCenterOfMass.y,
-      shape.localBoundsMin.z - record.localCenterOfMass.z,
-      shape.localBoundsMax.x - record.localCenterOfMass.x,
-      shape.localBoundsMax.y - record.localCenterOfMass.y,
-      shape.localBoundsMax.z - record.localCenterOfMass.z,
-      body.quaternion,
-      body.position
-    );
+    const transformed = getShapeWorldBounds(body, record, shape);
     result.min.x = Math.min(result.min.x, transformed.min.x);
     result.min.y = Math.min(result.min.y, transformed.min.y);
     result.min.z = Math.min(result.min.z, transformed.min.z);
@@ -22050,16 +23486,7 @@ function getSleepingSupportBlockScanBounds(body) {
 }
 function getSleepingEnvironmentScanCluster(body, record) {
   const members = record.environmentCollider.shapes.map((shape) => {
-    const transformed = transformAxisAlignedBounds(
-      shape.localBoundsMin.x - record.localCenterOfMass.x,
-      shape.localBoundsMin.y - record.localCenterOfMass.y,
-      shape.localBoundsMin.z - record.localCenterOfMass.z,
-      shape.localBoundsMax.x - record.localCenterOfMass.x,
-      shape.localBoundsMax.y - record.localCenterOfMass.y,
-      shape.localBoundsMax.z - record.localCenterOfMass.z,
-      body.quaternion,
-      body.position
-    );
+    const transformed = getShapeWorldBounds(body, record, shape);
     return {
       maxX: Math.floor(transformed.max.x + DEFAULT_WORLD_BLOCK_SCAN_MARGIN),
       maxY: Math.floor(transformed.max.y + DEFAULT_WORLD_BLOCK_SCAN_MARGIN),
@@ -22072,17 +23499,17 @@ function getSleepingEnvironmentScanCluster(body, record) {
   const bounds = members.slice(1).reduce(mergeIntegerBounds, members[0]);
   return { bounds, members, shadowFilterEligible: false, sparse: members.length > 1 };
 }
-function getVelocityMargin(velocity, fixedTimeStep, tickSteps) {
+function getVelocityMargin(travel) {
   return Math.min(
-    DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN,
-    DEFAULT_WORLD_BLOCK_SCAN_MARGIN + Math.abs(velocity) * fixedTimeStep * tickSteps
+    travel > 0 ? MAX_FORWARD_SWEEP_MARGIN : DEFAULT_WORLD_BLOCK_SCAN_MAX_VELOCITY_MARGIN,
+    DEFAULT_WORLD_BLOCK_SCAN_MARGIN + Math.abs(travel)
   );
 }
-function addPredictedShapeScanClusters(clustersByDimension, dimension, body, record, fixedTimeStep, tickSteps) {
-  const bodyBounds = getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
-  const shadowFilterEligible = record.collider.shapes.length <= WORLD_BLOCK_SHADOW_MAX_SHAPES && integerBoundsVolume(bodyBounds) >= WORLD_BLOCK_SHADOW_MIN_SCAN_VOLUME;
+function addPredictedShapeScanClusters(clustersByDimension, dimension, body, record, fixedTimeStep, tickSteps, region) {
+  const bodyBounds = region?.bounds ?? getPredictedBodyScanBounds(body, fixedTimeStep, tickSteps);
+  const shadowFilterEligible = record.terrainScanShapes.length <= WORLD_BLOCK_SHADOW_MAX_SHAPES && integerBoundsVolume(bodyBounds) >= WORLD_BLOCK_SHADOW_MIN_SCAN_VOLUME;
   const shadowShapes = shadowFilterEligible ? getShadowScanShapes(body, record, fixedTimeStep, tickSteps) : void 0;
-  if (record.collider.shapes.length <= 1) {
+  if (record.terrainScanShapes.length <= 1) {
     addScanBoundsCluster(
       clustersByDimension,
       dimension,
@@ -22093,7 +23520,7 @@ function addPredictedShapeScanClusters(clustersByDimension, dimension, body, rec
     );
     return;
   }
-  const shapeBounds = getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
+  const shapeBounds = region?.members ?? getPredictedShapeScanBounds(body, record, fixedTimeStep, tickSteps);
   const shapeClusters = [];
   for (let index = 0; index < shapeBounds.length; index++) {
     const bounds = shapeBounds[index];
@@ -22228,6 +23655,7 @@ function normalizeObbCollisionLevel(value) {
 
 // src/Physics.ts
 var GET_SIMULATION_OPTIONS = /* @__PURE__ */ Symbol("getSimulationOptions");
+var GET_SPLIT_RENDERER = /* @__PURE__ */ Symbol("getSplitRenderer");
 var GET_COLLISION_SHELL = /* @__PURE__ */ Symbol("getCollisionShell");
 var GET_PLAYER_COLLISION_ENABLED = /* @__PURE__ */ Symbol("getPlayerCollisionEnabled");
 var GET_PLAYER_CARRYING_ENABLED = /* @__PURE__ */ Symbol("getPlayerCarryingEnabled");
@@ -22263,6 +23691,7 @@ var PLAYER_VERTICAL_DRAG_PER_TICK = 0.98;
 var PLAYER_TERMINAL_DOWNWARD_SPEED = PLAYER_GRAVITY_PER_TICK * PLAYER_VERTICAL_DRAG_PER_TICK / (1 - PLAYER_VERTICAL_DRAG_PER_TICK);
 var SAFE_FALL_DISTANCE = 3;
 var LANDING_APPROACH_RETENTION_TICKS = 2;
+var MIN_SHELF_MUSHROOM_REBOUND_SPEED = 0.21;
 var MAX_LANDING_PARTICLES = 96;
 var LANDING_PARTICLE_SURFACE_OFFSET_Y = 0.02;
 var LANDING_PARTICLE_UPWARD_DIRECTION = 0.8;
@@ -22366,6 +23795,9 @@ var PhysicsBody = class {
   getRotation() {
     return __privateGet(this, _kernelBody).getRotation();
   }
+  getRenderQuaternion() {
+    return __privateGet(this, _kernelBody).getRenderQuaternion();
+  }
   getVisualRotation(reference) {
     return __privateGet(this, _kernelBody).getVisualRotation(reference);
   }
@@ -22458,9 +23890,9 @@ var PhysicsBody = class {
 _kernelBody = new WeakMap();
 _onBoundsChanged = new WeakMap();
 _onRemoved = new WeakMap();
-var _blocks, _blocksByKey, _blocksByPackedKey, _blockOrderByPackedKey, _logicalColliderIndex, _collisionProxy, _visuals, _openCubeBlockKeys, _runtimeRepresentation, _runtimeRepresentationState, _flowingFluidDryTicks, _contentRevision, _massMoment, _totalMass, _PhysicsContraption_instances, computeCenterOfMassUpdate_fn, applyMassAndColliderUpdate_fn, rebuildPhysicsRepresentation_fn;
+var _blocks, _blocksByKey, _blocksByPackedKey, _blockOrderByPackedKey, _logicalColliderIndex, _collisionProxy, _visuals, _poses, _retiring2, _waitingForSplit, _failedSplitPublication, _openCubeBlockKeys, _runtimeRepresentation, _runtimeRepresentationState, _flowingFluidDryTicks, _contentRevision, _inertia, _massMoment, _totalMass, _PhysicsContraption_instances, computeCenterOfMassUpdate_fn, applyMassAndColliderUpdate_fn, rebuildPhysicsRepresentation_fn;
 var PhysicsContraption = class {
-  constructor(body, blocks, visuals, logicalColliderIndex, collisionProxy, massMoment, totalMass, runtimeRepresentation, runtimeRepresentationState, foliageTint) {
+  constructor(body, blocks, visuals, poses, logicalColliderIndex, collisionProxy, inertia, massMoment, totalMass, runtimeRepresentation, runtimeRepresentationState, foliageTint) {
     __privateAdd(this, _PhysicsContraption_instances);
     __privateAdd(this, _blocks);
     __privateAdd(this, _blocksByKey, /* @__PURE__ */ new Map());
@@ -22471,11 +23903,16 @@ var PhysicsContraption = class {
     __privateAdd(this, _logicalColliderIndex);
     __privateAdd(this, _collisionProxy);
     __privateAdd(this, _visuals);
+    __privateAdd(this, _poses);
+    __privateAdd(this, _retiring2, false);
+    __privateAdd(this, _waitingForSplit, false);
+    __privateAdd(this, _failedSplitPublication, false);
     __privateAdd(this, _openCubeBlockKeys, /* @__PURE__ */ new Set());
     __privateAdd(this, _runtimeRepresentation);
     __privateAdd(this, _runtimeRepresentationState);
     __privateAdd(this, _flowingFluidDryTicks, FLOWING_FLUID_COLLISION_RECOVERY_TICKS);
     __privateAdd(this, _contentRevision, 0);
+    __privateAdd(this, _inertia);
     __privateAdd(this, _massMoment);
     __privateAdd(this, _totalMass);
     this.body = body;
@@ -22484,8 +23921,10 @@ var PhysicsContraption = class {
     __privateSet(this, _logicalColliderIndex, logicalColliderIndex);
     __privateSet(this, _collisionProxy, collisionProxy);
     __privateSet(this, _visuals, visuals);
+    __privateSet(this, _poses, poses);
     __privateSet(this, _runtimeRepresentation, runtimeRepresentation);
     __privateSet(this, _runtimeRepresentationState, runtimeRepresentationState);
+    __privateSet(this, _inertia, inertia);
     __privateSet(this, _totalMass, totalMass);
     __privateSet(this, _massMoment, { ...massMoment });
     for (let index = 0; index < blocks.length; index++) {
@@ -22496,6 +23935,7 @@ var PhysicsContraption = class {
         block.localLocation.y,
         block.localLocation.z
       );
+      __privateGet(this, _poses).includeCell(block.localLocation);
       __privateGet(this, _blocksByKey).set(key, block);
       __privateGet(this, _blocksByPackedKey).set(packed, block);
       __privateGet(this, _blockOrderByPackedKey).set(packed, index);
@@ -22503,7 +23943,7 @@ var PhysicsContraption = class {
     this.syncVisuals(true);
     if (__privateGet(this, _visuals).initialPoseDeferred) {
       system6.run(() => {
-        if (!this.isValid) return;
+        if (!this.isValid || __privateGet(this, _waitingForSplit)) return;
         this.syncVisuals(true);
         __privateGet(this, _visuals).releaseInitialPose();
       });
@@ -22530,6 +23970,21 @@ var PhysicsContraption = class {
   get visualEntityIds() {
     return __privateGet(this, _visuals).entityIds;
   }
+  get savedVisualEntityIds() {
+    const ids = __privateGet(this, _visuals).entityIds;
+    return __privateGet(this, _visuals) instanceof FragmentRenderer ? [...ids, ...__privateGet(this, _visuals).reservedEntityIds] : ids;
+  }
+  [GET_SPLIT_RENDERER]() {
+    return __privateGet(this, _visuals);
+  }
+  commitSplitVisuals(source) {
+    if (!(__privateGet(this, _visuals) instanceof FragmentRenderer) || !(__privateGet(source, _visuals) instanceof FragmentRenderer) || !__privateGet(this, _visuals).commitSplit(__privateGet(source, _visuals))) return false;
+    try {
+      this.syncVisuals(true);
+    } catch {
+    }
+    return true;
+  }
   get visualEntityLocations() {
     return __privateGet(this, _visuals).entityLocations;
   }
@@ -22546,9 +24001,12 @@ var PhysicsContraption = class {
     return __privateGet(this, _visuals).visualAnchorLocal;
   }
   attachOutlineEntity(entity) {
-    return __privateGet(this, _visuals).attachAuxiliaryRider(entity);
+    if (!__privateGet(this, _visuals).attachAuxiliaryRider(entity)) return false;
+    entity.addTag(__privateGet(this, _poses).tag);
+    return true;
   }
   detachOutlineEntity(entity) {
+    if (entity.isValid) entity.removeTag(__privateGet(this, _poses).tag);
     __privateGet(this, _visuals).detachAuxiliaryRider(entity);
   }
   attachPersistentEntity(entity) {
@@ -22581,6 +24039,41 @@ var PhysicsContraption = class {
     __privateWrapper(this, _contentRevision)._++;
     return true;
   }
+  /** Update one existing slot, preserving its identity, mass and attachment to the body. */
+  setBlockVariant(variant) {
+    var _a;
+    const next = normalizeContraptionBlocks([variant])[0];
+    const key = blockKey(next.localLocation);
+    const current = __privateGet(this, _blocksByKey).get(key);
+    const visual = next.visual;
+    if (!current?.visual || !visual || current.visual.family !== visual.family) return false;
+    if (visual.renderer === "log_fragment") {
+      if (current.visual.renderer !== "log_fragment" || current.visual.allBark !== visual.allBark || !Number.isInteger(visual.state) || visual.state < 2 || visual.state > 7) return false;
+      const itemTypeId = next.itemTypeId ?? next.typeId;
+      if (!__privateGet(this, _visuals).setLogBlockVisualState(key, visual.state, itemTypeId)) return false;
+      current.typeId = next.typeId;
+      current.itemTypeId = itemTypeId;
+      current.visual.state = visual.state;
+      __privateWrapper(this, _contentRevision)._++;
+      return true;
+    }
+    if (visual.renderer !== "attachment_fragment" || current.typeId !== next.typeId) return false;
+    const resize = Array.isArray(next.collisionShape);
+    if (resize ? !Array.isArray(current.collisionShape) : next.collisionShape !== current.collisionShape) return false;
+    if (!this.setAttachmentBlockVisualState(next.localLocation, visual.state)) return false;
+    if (resize) {
+      current.collisionShape = next.collisionShape;
+      const changed = [current];
+      __privateGet(this, _logicalColliderIndex).addBlocks(changed);
+      const logical = __privateGet(this, _logicalColliderIndex).collider;
+      const runtime = __privateGet(this, _runtimeRepresentationState)?.addBlocks?.(changed) ?? ((_a = __privateGet(this, _runtimeRepresentation)) == null ? void 0 : _a.call(this, __privateGet(this, _blocks)));
+      this.body.setEnvironmentCollider(logical);
+      __privateGet(this, _collisionProxy).setCollider(logical);
+      this.body.setColliderIncrementally(runtime?.collider ?? logical);
+      this.body.setInertiaTensor(__privateGet(this, _inertia).centered(__privateGet(this, _totalMass), this.body.getCenterOfMass()));
+    }
+    return true;
+  }
   getBlockAtLocalLocation(location) {
     if (!Number.isInteger(location.x) || !Number.isInteger(location.y) || !Number.isInteger(location.z)) {
       return void 0;
@@ -22596,7 +24089,7 @@ var PhysicsContraption = class {
     return __privateGet(this, _visuals).hasIntactEntities();
   }
   hasKnownVisualIntegrityFailure() {
-    return __privateGet(this, _visuals).hasKnownIntegrityFailure();
+    return __privateGet(this, _failedSplitPublication) || __privateGet(this, _visuals).hasKnownIntegrityFailure();
   }
   hasKnownCollisionIntegrityFailure() {
     return __privateGet(this, _collisionProxy).hasKnownIntegrityFailure;
@@ -22669,12 +24162,14 @@ var PhysicsContraption = class {
       y: direction.y / directionLength,
       z: direction.z / directionLength
     };
-    const localOrigin = this.body.worldPointToLocal(origin);
-    const localEnd = this.body.worldPointToLocal({
+    const display = options?.displayPose ? __privateGet(this, _poses).display : void 0;
+    const localOrigin = display ? toLocal(display, origin) : this.body.worldPointToLocal(origin);
+    const end = {
       x: origin.x + unitDirection.x,
       y: origin.y + unitDirection.y,
       z: origin.z + unitDirection.z
-    });
+    };
+    const localEnd = display ? toLocal(display, end) : this.body.worldPointToLocal(end);
     const localDirection = {
       x: localEnd.x - localOrigin.x,
       y: localEnd.y - localOrigin.y,
@@ -22689,19 +24184,16 @@ var PhysicsContraption = class {
       localOrigin,
       localDirection,
       maximumDistance,
-      { skipContainingCell: options?.skipContainingBlock }
+      { skipContainingCell: options?.skipContainingBlock, selection: options?.displayPose }
     );
     if (!closest) return void 0;
-    const location = {
-      x: origin.x + unitDirection.x * closest.distance,
-      y: origin.y + unitDirection.y * closest.distance,
-      z: origin.z + unitDirection.z * closest.distance
-    };
     const localLocation = {
       x: localOrigin.x + localDirection.x * closest.distance,
       y: localOrigin.y + localDirection.y * closest.distance,
       z: localOrigin.z + localDirection.z * closest.distance
     };
+    const location = this.body.localPointToWorld(localLocation);
+    if (display && Math.hypot(location.x - origin.x, location.y - origin.y, location.z - origin.z) > maximumDistance + 1) return void 0;
     const localZero = this.body.localPointToWorld({ x: 0, y: 0, z: 0 });
     const rotatedNormal = this.body.localPointToWorld(closest.localNormal);
     const normal = normalizeVector({
@@ -22712,6 +24204,11 @@ var PhysicsContraption = class {
     return {
       block: closest.block,
       distance: closest.distance,
+      displayLocation: display ? {
+        x: origin.x + unitDirection.x * closest.distance,
+        y: origin.y + unitDirection.y * closest.distance,
+        z: origin.z + unitDirection.z * closest.distance
+      } : void 0,
       face: closest.face,
       localLocation,
       localNormal: closest.localNormal,
@@ -22747,7 +24244,7 @@ var PhysicsContraption = class {
     }
     __privateWrapper(this, _contentRevision)._++;
     __privateGet(this, _visuals).removeBlocks(removedKeys);
-    __privateGet(this, _visuals).rebaseVisualAnchor(__privateGet(this, _blocks));
+    const rebased = __privateGet(this, _visuals).rebaseVisualAnchor(__privateGet(this, _blocks), __privateGet(this, _poses).display !== void 0);
     for (const key of __privateGet(this, _openCubeBlockKeys)) {
       if (!__privateGet(this, _visuals).setCubeBlockOpenState(key, true)) {
         throw new Error(`Could not restore open cube state at ${key} after visual rebasing.`);
@@ -22762,6 +24259,7 @@ var PhysicsContraption = class {
       return removed;
     }
     __privateMethod(this, _PhysicsContraption_instances, rebuildPhysicsRepresentation_fn).call(this, removed, removed.some((block) => block.runtimeCollidable !== false));
+    if (rebased) this.syncVisuals(true);
     return removed;
   }
   /** Add ordinary Stage 2 blocks without changing the body's world transform. */
@@ -22790,7 +24288,9 @@ var PhysicsContraption = class {
       __privateGet(this, _blockOrderByPackedKey).set(packed, __privateGet(this, _blocks).length);
       __privateGet(this, _blocksByPackedKey).set(packed, block);
       __privateGet(this, _blocks).push(block);
+      __privateGet(this, _poses).includeCell(block.localLocation);
       const mass = block.mass ?? DEFAULT_OTHER_BLOCK_MASS3;
+      __privateGet(this, _inertia).add(block.localLocation, mass);
       __privateSet(this, _totalMass, __privateGet(this, _totalMass) + mass);
       __privateGet(this, _massMoment).x += block.localLocation.x * mass;
       __privateGet(this, _massMoment).y += block.localLocation.y * mass;
@@ -22807,7 +24307,7 @@ var PhysicsContraption = class {
   }
   remove() {
     __privateGet(this, _collisionProxy).dispose();
-    __privateGet(this, _visuals).remove();
+    if (!__privateGet(this, _retiring2)) __privateGet(this, _visuals).remove();
     __privateGet(this, _blocksByKey).clear();
     __privateGet(this, _blocksByPackedKey).clear();
     __privateGet(this, _blockOrderByPackedKey).clear();
@@ -22815,7 +24315,53 @@ var PhysicsContraption = class {
     __privateGet(this, _blocks).length = 0;
     if (this.body.isValid) this.body.remove();
   }
+  get raycastBounds() {
+    return __privateGet(this, _poses).bounds;
+  }
+  get isDisplaySettling() {
+    return __privateGet(this, _poses).isSettling;
+  }
+  displayPoint(local) {
+    const display = __privateGet(this, _poses).display;
+    return display ? toWorld(display, local) : this.body.localPointToWorld(local);
+  }
+  inheritPoses(source) {
+    __privateGet(this, _poses).inherit(__privateGet(source, _poses));
+    this.syncVisuals(true);
+  }
+  retireAfterSplit(children) {
+    const deadline = system6.currentTick + RIDER_ATTACHMENT_TIMEOUT_TICKS;
+    for (const child of children) __privateSet(child, _waitingForSplit, true);
+    __privateSet(this, _retiring2, true);
+    this.remove();
+    const handoff = () => {
+      if (system6.currentTick < deadline && children.some((child) => child.isValid && __privateGet(child, _visuals).hasPendingVisualRiders)) {
+        system6.run(handoff);
+        return;
+      }
+      try {
+        for (const child of children) {
+          __privateSet(child, _waitingForSplit, false);
+          if (!child.isValid) continue;
+          try {
+            child.syncVisuals(true);
+            __privateGet(child, _visuals).releaseInitialPose();
+          } catch {
+            __privateSet(child, _failedSplitPublication, true);
+          }
+        }
+      } finally {
+        __privateGet(this, _visuals).remove();
+      }
+    };
+    system6.run(handoff);
+  }
   syncVisuals(force = false) {
+    const tick = system6.currentTick;
+    if (force || __privateGet(this, _poses).needsSample(tick, this.body.isSleeping)) {
+      __privateGet(this, _poses).sample(tick, this.body.location, this.body.getRenderQuaternion());
+      __privateGet(this, _poses).publish(this.body.dimension.dimension, __privateGet(this, _visuals).visualAnchorLocal, tick, force);
+    }
     return __privateGet(this, _visuals).sync(force);
   }
   syncCollision(snapshotIndex, collisionShell, enabled, surfaceMotionEnabled, surfaceContactCallback) {
@@ -22853,11 +24399,16 @@ _blockOrderByPackedKey = new WeakMap();
 _logicalColliderIndex = new WeakMap();
 _collisionProxy = new WeakMap();
 _visuals = new WeakMap();
+_poses = new WeakMap();
+_retiring2 = new WeakMap();
+_waitingForSplit = new WeakMap();
+_failedSplitPublication = new WeakMap();
 _openCubeBlockKeys = new WeakMap();
 _runtimeRepresentation = new WeakMap();
 _runtimeRepresentationState = new WeakMap();
 _flowingFluidDryTicks = new WeakMap();
 _contentRevision = new WeakMap();
+_inertia = new WeakMap();
 _massMoment = new WeakMap();
 _totalMass = new WeakMap();
 _PhysicsContraption_instances = new WeakSet();
@@ -22885,7 +24436,7 @@ applyMassAndColliderUpdate_fn = function(logicalCollider, representation, center
   this.body.setMass(__privateGet(this, _totalMass));
   this.body.setCenterOfMass(centerUpdate.nextCenterOfMass);
   if (centerUpdate.nextCenterVelocity) this.body.setVelocity(centerUpdate.nextCenterVelocity);
-  this.body.setInertia(computeContraptionInertia(logicalCollider, __privateGet(this, _totalMass)));
+  this.body.setInertiaTensor(__privateGet(this, _inertia).centered(__privateGet(this, _totalMass), centerUpdate.nextCenterOfMass));
   this.body.setBuoyancyPoints(
     representation?.buoyancyPoints ?? createDefaultContraptionBuoyancyPoints(__privateGet(this, _blocks))
   );
@@ -22896,6 +24447,7 @@ rebuildPhysicsRepresentation_fn = function(removed, runtimeColliderChanged) {
   const logicalCollider = __privateGet(this, _logicalColliderIndex).collider;
   for (const block of removed) {
     const mass = block.mass ?? DEFAULT_OTHER_BLOCK_MASS3;
+    __privateGet(this, _inertia).add(block.localLocation, -mass);
     __privateSet(this, _totalMass, __privateGet(this, _totalMass) - mass);
     __privateGet(this, _massMoment).x -= block.localLocation.x * mass;
     __privateGet(this, _massMoment).y -= block.localLocation.y * mass;
@@ -22906,7 +24458,7 @@ rebuildPhysicsRepresentation_fn = function(removed, runtimeColliderChanged) {
   const representation = __privateGet(this, _runtimeRepresentationState)?.removeBlocks(removed) ?? ((_a = __privateGet(this, _runtimeRepresentation)) == null ? void 0 : _a.call(this, __privateGet(this, _blocks)));
   __privateMethod(this, _PhysicsContraption_instances, applyMassAndColliderUpdate_fn).call(this, logicalCollider, representation, centerUpdate, !__privateGet(this, _runtimeRepresentation) || runtimeColliderChanged);
 };
-var _assemblies, _contraptionSpatialIndex, _contraptionByVisualEntityId, _bodies2, _footstepContacts, _footstepStates, _landingApproaches, _mountObb, _spatiallyActiveContraptionIds, _contraptionRaycastRevision, _recordSurfaceContact, _runtime2, _world2, _PhysicsDimension_instances, emitSurfaceContactEffects_fn, recordLandingApproaches_fn, emitSurfaceSound_fn, emitLandingEffects_fn, emitSprintingParticle_fn, emitLandingParticles_fn, emitCollision_fn, emitFluidEntry_fn, pruneInvalid_fn;
+var _assemblies, _contraptionSpatialIndex, _contraptionByVisualEntityId, _bodies2, _footstepContacts, _footstepStates, _landingApproaches, _mountObb, _spatiallyActiveContraptionIds, _contraptionRaycastRevision, _recordSurfaceContact, _runtime2, _world2, _nextPoseId, _PhysicsDimension_instances, emitSurfaceContactEffects_fn, recordLandingApproaches_fn, emitSurfaceSound_fn, emitLandingEffects_fn, emitSprintingParticle_fn, emitLandingParticles_fn, emitCollision_fn, emitFluidEntry_fn, pruneInvalid_fn;
 var PhysicsDimension = class {
   constructor(worldInstance, dimension) {
     __privateAdd(this, _PhysicsDimension_instances);
@@ -22954,6 +24506,7 @@ var PhysicsDimension = class {
     });
     __privateAdd(this, _runtime2);
     __privateAdd(this, _world2);
+    __privateAdd(this, _nextPoseId, 1);
     __privateSet(this, _world2, worldInstance);
     this.dimension = typeof dimension === "string" ? world4.getDimension(dimension) : dimension;
     __privateSet(this, _mountObb, new MountObb(
@@ -22994,10 +24547,11 @@ var PhysicsDimension = class {
     __privateGet(this, _bodies2).set(body.id, body);
     return body;
   }
-  createContraption(options) {
+  createContraption(options, splitSource) {
     const blocks = normalizeContraptionBlocks(options.blocks);
     const foliageTint = normalizeContraptionFoliageTint(options.foliageTint);
-    const visualEntityTags = normalizeVisualEntityTags(options.visualEntityTags);
+    const poses = new PoseHistory(__privateWrapper(this, _nextPoseId)._++);
+    const visualEntityTags = [...normalizeVisualEntityTags(options.visualEntityTags), poses.tag];
     const logicalColliderIndex = new ContraptionColliderIndex(blocks);
     const logicalCollider = logicalColliderIndex.collider;
     const runtimeRepresentationState = options.runtimeRepresentation?.createIncrementalState?.(blocks);
@@ -23024,7 +24578,7 @@ var PhysicsDimension = class {
       y: massProperties.moment.y / mass,
       z: massProperties.moment.z / mass
     });
-    body.setInertia(computeContraptionInertia(logicalCollider, mass));
+    body.setInertiaTensor(massProperties.inertia.centered(mass, body.getCenterOfMass()));
     const visualAnchor = selectContraptionVisualAnchor(blocks);
     let contraption;
     let visuals;
@@ -23049,7 +24603,9 @@ var PhysicsDimension = class {
         visualAnchor,
         (entityId) => {
           if (contraption) __privateGet(this, _contraptionByVisualEntityId).set(entityId, contraption);
-        }
+        },
+        visualEntityTags,
+        splitSource?.[GET_SPLIT_RENDERER]()
       );
       if (!visuals) {
         const cubeFragmentBlocks = blocks.filter(
@@ -23140,8 +24696,10 @@ var PhysicsDimension = class {
         body,
         blocks,
         visuals,
+        poses,
         logicalColliderIndex,
         collisionProxy,
+        massProperties.inertia,
         massProperties.moment,
         mass,
         options.runtimeRepresentation,
@@ -23273,7 +24831,8 @@ var PhysicsDimension = class {
     __privateGet(this, _footstepContacts).clear();
     for (const contraption of __privateGet(this, _assemblies).values()) {
       const wasSpatiallyActive = __privateGet(this, _spatiallyActiveContraptionIds).has(contraption.id);
-      const isSpatiallyActive = contraption.body.isActive;
+      contraption.syncVisuals();
+      const isSpatiallyActive = contraption.body.isActive || contraption.isDisplaySettling;
       if (isSpatiallyActive) __privateGet(this, _spatiallyActiveContraptionIds).add(contraption.id);
       else __privateGet(this, _spatiallyActiveContraptionIds).delete(contraption.id);
       if (isSpatiallyActive || wasSpatiallyActive) {
@@ -23288,7 +24847,6 @@ var PhysicsDimension = class {
         playerCarryingEnabled,
         solidCollisionEnabled && playerSnapshots.length > 0 ? __privateGet(this, _recordSurfaceContact) : void 0
       );
-      contraption.syncVisuals();
     }
     __privateGet(this, _mountObb).tick(
       playerMountEnabled && __privateGet(this, _assemblies).size > 0,
@@ -23330,6 +24888,7 @@ _contraptionRaycastRevision = new WeakMap();
 _recordSurfaceContact = new WeakMap();
 _runtime2 = new WeakMap();
 _world2 = new WeakMap();
+_nextPoseId = new WeakMap();
 _PhysicsDimension_instances = new WeakSet();
 /** Plays sparse surface events from the existing player-support contact pass. */
 emitSurfaceContactEffects_fn = function() {
@@ -23418,6 +24977,18 @@ emitSurfaceSound_fn = function(contact, sound) {
 };
 /** Plays the vanilla land event, or fall plus particles for hard landings. */
 emitLandingEffects_fn = function(contact, downwardSpeed) {
+  if (contact.blockTypeId === "minecraft:shelf_mushroom" && contact.entity.typeId === "minecraft:player") {
+    const impactSpeed = contact.landingDownwardSpeed ?? downwardSpeed;
+    const speed = impactSpeed * (this.getBlockProperties(contact.blockTypeId).restitution ?? 0);
+    if (speed > MIN_SHELF_MUSHROOM_REBOUND_SPEED) {
+      if (contact.mountContact) {
+        __privateGet(this, _mountObb).bounceRider(contact.entity.id, speed);
+      } else {
+        const impulse = speed - Math.max(0, contact.entity.getVelocity().y);
+        if (impulse > 0) contact.entity.applyImpulse({ x: 0, y: impulse, z: 0 });
+      }
+    }
+  }
   const fallDistance = estimatePlayerFallDistance(downwardSpeed);
   if (fallDistance > SAFE_FALL_DISTANCE) {
     __privateMethod(this, _PhysicsDimension_instances, emitSurfaceSound_fn).call(this, contact, resolveVanillaBlockFallSound(contact.blockTypeId));
@@ -23882,6 +25453,7 @@ function spawnTaggedVisualEntity(dimension, typeId, location, tags) {
   const entity = dimension.spawnEntity(typeId, location);
   try {
     for (const tag of tags) {
+      if (tag.startsWith("tp_pose_") && typeId.endsWith("_carrier")) continue;
       if (!entity.addTag(tag)) {
         throw new Error(`Could not assign visual entity tag ${tag}.`);
       }
